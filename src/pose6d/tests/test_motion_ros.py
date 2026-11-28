@@ -242,6 +242,55 @@ def test_motion_ros_tool_power_uses_task_token_and_verified_readback(monkeypatch
     assert "/r/tool_power_control" in adapter.node.client_names
 
 
+@pytest.mark.parametrize(("enabled", "voltage"), [(True, 24), (False, 0)])
+def test_motion_ros_tool_power_reconciles_timeout_when_readback_confirms_target(monkeypatch, enabled, voltage):
+    import json
+
+    adapter, _stop = port(monkeypatch, Action())
+    adapter.tool_power = Client()
+    adapter.tool_power_status = Client(Trigger.Response(
+        success=True,
+        message=json.dumps({"available": True, "voltage_v": voltage}),
+    ))
+    calls = []
+
+    def service(client, request, **kwargs):
+        calls.append((client, request, kwargs))
+        if client is adapter.tool_power:
+            raise TimeoutError("ROS service /r/tool_power_control timed out after 3s")
+        return client.response
+
+    adapter._service = service
+    state = adapter.set_tool_power(enabled, "lease-token")
+
+    assert state["voltage_v"] == voltage
+    assert len(calls) == 2
+    assert calls[0][0] is adapter.tool_power
+    assert calls[1][0] is adapter.tool_power_status
+    assert calls[1][2] == {"read_only": True}
+    assert "readback confirmed" in adapter.node.logs[-1]
+
+
+def test_motion_ros_tool_power_timeout_stays_unknown_when_readback_disagrees(monkeypatch):
+    import json
+
+    adapter, _stop = port(monkeypatch, Action())
+    adapter.tool_power = Client()
+    adapter.tool_power_status = Client(Trigger.Response(
+        success=True,
+        message=json.dumps({"available": True, "voltage_v": 24}),
+    ))
+
+    def service(client, request, **kwargs):
+        if client is adapter.tool_power:
+            raise TimeoutError("ROS service /r/tool_power_control timed out after 3s")
+        return client.response
+
+    adapter._service = service
+    with pytest.raises(TimeoutError, match="did not confirm 0 V"):
+        adapter.set_tool_power(False, "lease-token")
+
+
 @pytest.mark.parametrize(("success", "payload"), [
     (False, '{"available":true,"voltage_v":24,"message":"lease denied"}'),
     (True, '{"available":true,"voltage_v":0}'),

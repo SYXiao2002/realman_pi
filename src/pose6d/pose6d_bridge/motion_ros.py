@@ -54,6 +54,7 @@ class MotionRosPort:
         self.fk = node.create_client(ForwardKinematics, f"/{arm}/forward_kinematics", callback_group=self.group)
         self.task = node.create_client(TaskControl, f"/{arm}/task_control", callback_group=self.group)
         self.tool_power = node.create_client(SetToolPower, f"/{arm}/tool_power_control", callback_group=self.group)
+        self.tool_power_status = node.create_client(Trigger, f"/{arm}/tool_power_status", callback_group=self.group)
         self.select_tool_client = node.create_client(SelectFrame, f"/{arm}/coordinates/select_tool", callback_group=self.group)
         self.stop_client = node.create_client(Trigger, f"/{arm}/stop", callback_group=self.group)
         self.action = ActionClient(node, ExecuteMotion, f"/{arm}/execute_motion", callback_group=self.group)
@@ -233,6 +234,7 @@ class MotionRosPort:
             name = next((f"/{self.arm}/{suffix}" for attr, suffix in (
                 ("pose", "get_current_pose"), ("fk", "forward_kinematics"), ("init_pose", "get_init_pose"),
                 ("task", "task_control"), ("tool_power", "tool_power_control"),
+                ("tool_power_status", "tool_power_status"),
                 ("select_tool_client", "coordinates/select_tool"), ("stop_client", "stop"))
                 if client is getattr(self, attr, None)), "ROS service")
         operation = f"ROS service {name}"
@@ -397,12 +399,38 @@ class MotionRosPort:
         request = SetToolPower.Request()
         request.enabled = bool(enabled)
         request.task_token = task_token
-        response = self._service(self.tool_power, request)
+        expected_voltage = 24 if enabled else 0
+        try:
+            response = self._service(self.tool_power, request)
+        except TimeoutError as error:
+            # A timed-out ROS service call is not cancelled. The controller may
+            # already have changed voltage, so reconcile with the driver's
+            # read-only voltage endpoint before failing the automatic sequence.
+            if "timed out after" not in str(error):
+                raise
+            try:
+                readback = self._service(self.tool_power_status, Trigger.Request(), read_only=True)
+                state = json.loads(readback.message)
+            except Exception as read_error:
+                raise TimeoutError(
+                    f"{error}; tool voltage readback failed: {read_error}"
+                ) from error
+            if (readback.success and isinstance(state, dict)
+                    and state.get("available") is True
+                    and state.get("voltage_v") == expected_voltage):
+                self.node.get_logger().warning(
+                    f"{error}; tool voltage readback confirmed {expected_voltage} V"
+                )
+                return state
+            actual_voltage = state.get("voltage_v") if isinstance(state, dict) else None
+            raise TimeoutError(
+                f"{error}; tool voltage readback did not confirm {expected_voltage} V "
+                f"(reported {actual_voltage!r} V)"
+            ) from error
         try:
             state = json.loads(response.message)
         except (TypeError, ValueError):
             state = {}
-        expected_voltage = 24 if enabled else 0
         if (not response.success or not isinstance(state, dict) or state.get("available") is not True
                 or state.get("voltage_v") != expected_voltage):
             detail = state.get("message") if isinstance(state, dict) else None
