@@ -496,6 +496,7 @@ _ARMS = frozenset({"l", "m", "r"})
 _MOTION_FIELDS = frozenset(
     {
         "default_timeout_sec",
+        "trajectory_start_timeout_sec",
         "max_linear_speed_mps",
         "max_angular_speed_radps",
         "hard_max_linear_speed_mps",
@@ -551,6 +552,7 @@ class MotionSettings:
     pose_goal_position_tolerance_m: float = 0.002
     pose_goal_rotation_tolerance_rad: float = 0.02
     pose_goal_settle_sec: float = 0.2
+    trajectory_start_timeout_sec: float = 1.0
 
     @property
     def linear_speed_hard_limit_mps(self) -> float:
@@ -670,6 +672,10 @@ class MotionSettings:
             parsed[robot] = cls(
                 default_timeout_sec=_positive_finite(
                     values["default_timeout_sec"], f"robots.{robot}.default_timeout_sec"
+                ),
+                trajectory_start_timeout_sec=_positive_finite(
+                    values.get("trajectory_start_timeout_sec", 1.0),
+                    f"robots.{robot}.trajectory_start_timeout_sec",
                 ),
                 max_linear_speed_mps=standard_linear_speed,
                 max_angular_speed_radps=standard_angular_speed,

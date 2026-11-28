@@ -333,6 +333,7 @@ def make_coordinator(
     active_reference=None,
     recover_event_channel=None,
     stop_timeout_sec: float = 2.0,
+    trajectory_start_timeout_sec: float = 1.0,
     before_motion=None,
 ) -> tuple[MotionCoordinator, FakeAdapter, FakeClock, ArmOwnership]:
     adapter = adapter or FakeAdapter()
@@ -366,6 +367,7 @@ def make_coordinator(
         sleep=clock.sleep,
         poll_period_sec=0.01,
         stop_timeout_sec=stop_timeout_sec,
+        trajectory_start_timeout_sec=trajectory_start_timeout_sec,
         **({"before_motion": before_motion} if before_motion is not None else {}),
     )
     return coordinator, adapter, clock, ownership
@@ -2247,10 +2249,11 @@ def test_arm_ownership_is_atomic_and_release_is_idempotent():
     assert ownership.is_busy("l") is False
 
 
+@pytest.mark.parametrize("command", [CommandType.MOVEL, CommandType.MOVEJ_P])
 @pytest.mark.parametrize("missing", ["callback", "active_window"])
-def test_base_movel_uses_settled_tcp_when_event_evidence_is_missing(missing):
+def test_base_pose_move_uses_settled_tcp_when_event_evidence_is_missing(command, missing):
     coordinator, adapter, clock, ownership = make_coordinator()
-    goal = replace(pose_goal(CommandType.MOVEL), reference_type=ReferenceType.BASE, reference_name="base", timeout_sec=1.0)
+    goal = replace(pose_goal(command), reference_type=ReferenceType.BASE, reference_name="base", timeout_sec=1.0)
     handle = FakeGoalHandle(goal)
     adapter.forward_kinematics = lambda joints: (0, [*goal.pose_position_m, 0, 0, 0])
     if missing == "active_window":
@@ -2275,6 +2278,35 @@ def test_base_movel_uses_settled_tcp_when_event_evidence_is_missing(missing):
     # A pose proof does not flush native callbacks. Reset is required before
     # accepting another generation, rather than pretending an event arrived.
     assert coordinator.event_channel_recovery_required
+
+
+@pytest.mark.parametrize("failure_event", [False, True])
+def test_motion_that_never_starts_fails_before_the_full_goal_timeout(failure_event):
+    coordinator, adapter, clock, ownership = make_coordinator(trajectory_start_timeout_sec=0.03)
+    adapter.stopped = True
+    handle = FakeGoalHandle(replace(pose_goal(CommandType.MOVEJ_P), timeout_sec=1.0))
+    emitted = False
+
+    def emit_event():
+        nonlocal emitted
+        if failure_event and not emitted:
+            emitted = True
+            coordinator.handle_event(
+                SimpleNamespace(event_type=1, trajectory_state=False, trajectory_connect=0, device=0)
+            )
+
+    clock.on_sleep = emit_event
+    result = coordinator.execute(handle)
+
+    assert result.terminal_state == FakeResult.ABORTED
+    assert not result.success
+    assert clock.now < handle.request.timeout_sec
+    assert adapter.calls.count(("stop",)) == 1
+    assert ownership.is_busy("l") is False
+    if failure_event:
+        assert "controller reported trajectory failure before motion became active" in result.message
+    else:
+        assert "did not become active before startup timeout" in result.message
 
 
 @pytest.mark.parametrize("fault", ["position", "rotation", "fk", "active", "cancel", "nan"])

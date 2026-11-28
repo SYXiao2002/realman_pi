@@ -5,6 +5,8 @@ robots:
   l:
     # Action deadline in seconds; bounds a stalled operation without an infinite wait.
     default_timeout_sec: 10.0
+    # Fail a command promptly if the controller never reports trajectory startup.
+    trajectory_start_timeout_sec: 1.0
     # Cartesian translation speed in m/s; low by default for shared-cell commissioning.
     max_linear_speed_mps: 0.15
     # Cartesian rotation speed in rad/s; keep below abrupt wrist motion limits.
@@ -34,7 +36,7 @@ robots:
     hard_max_linear_accel_mps2: 2.0
     # Per-joint terminal tolerance in degrees; success requires every joint to converge.
     joint_goal_tolerance_deg: 0.25
-    # BASE MOVEL fallback: fresh TCP FK must stay this close to the target
+    # BASE MOVEL/MOVEJ_P fallback: fresh TCP FK must stay this close to the target
     # while the controller reports inactive and all joints remain settled.
     # Missing callback alone never proves success; WORK/TOOL keep event completion.
     pose_goal_position_tolerance_m: 0.002
@@ -50,6 +52,8 @@ robots:
   m:
     # Action deadline in seconds; bounds a stalled operation without an infinite wait.
     default_timeout_sec: 10.0
+    # Fail a command promptly if the controller never reports trajectory startup.
+    trajectory_start_timeout_sec: 1.0
     # Cartesian translation speed in m/s; low by default for shared-cell commissioning.
     max_linear_speed_mps: 0.05
     # Cartesian rotation speed in rad/s; keep below abrupt wrist motion limits.
@@ -70,7 +74,7 @@ robots:
     hard_max_angular_accel_radps2: 0.50
     # Per-joint terminal tolerance in degrees; success requires every joint to converge.
     joint_goal_tolerance_deg: 0.25
-    # BASE MOVEL fallback: fresh TCP FK must stay this close to the target
+    # BASE MOVEL/MOVEJ_P fallback: fresh TCP FK must stay this close to the target
     # while the controller reports inactive and all joints remain settled.
     # Missing callback alone never proves success; WORK/TOOL keep event completion.
     pose_goal_position_tolerance_m: 0.002
@@ -86,6 +90,8 @@ robots:
   r:
     # Action deadline in seconds; bounds a stalled operation without an infinite wait.
     default_timeout_sec: 10.0
+    # Fail a command promptly if the controller never reports trajectory startup.
+    trajectory_start_timeout_sec: 1.0
     # Cartesian translation speed in m/s; low by default for shared-cell commissioning.
     max_linear_speed_mps: 0.15
     # Cartesian rotation speed in rad/s; keep below abrupt wrist motion limits.
@@ -115,7 +121,7 @@ robots:
     hard_max_linear_accel_mps2: 2.0
     # Per-joint terminal tolerance in degrees; success requires every joint to converge.
     joint_goal_tolerance_deg: 0.25
-    # BASE MOVEL fallback: fresh TCP FK must stay this close to the target
+    # BASE MOVEL/MOVEJ_P fallback: fresh TCP FK must stay this close to the target
     # while the controller reports inactive and all joints remain settled.
     # Missing callback alone never proves success; WORK/TOOL keep event completion.
     pose_goal_position_tolerance_m: 0.002

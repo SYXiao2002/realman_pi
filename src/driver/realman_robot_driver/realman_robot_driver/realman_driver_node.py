@@ -219,6 +219,7 @@ class RealManDriverNode(Node):
             trajectory_action_type=ExecuteTrajectory,
             recover_event_channel=lambda token: self._recover_event_channel(token),
             stop_timeout_sec=self.motion_settings.stop_timeout_sec,
+            trajectory_start_timeout_sec=self.motion_settings.trajectory_start_timeout_sec,
             joint_goal_tolerance_deg=self.motion_settings.joint_goal_tolerance_deg,
             pose_goal_position_tolerance_m=self.motion_settings.pose_goal_position_tolerance_m,
             pose_goal_rotation_tolerance_rad=self.motion_settings.pose_goal_rotation_tolerance_rad,

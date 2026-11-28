@@ -210,6 +210,7 @@ class MotionCoordinator:
         sleep: Callable[[float], None] = time.sleep,
         poll_period_sec: float = 0.02,
         stop_timeout_sec: float = 2.0,
+        trajectory_start_timeout_sec: float = 1.0,
         joint_goal_tolerance_deg: float = 0.25,
         pose_goal_position_tolerance_m: float = 0.002,
         pose_goal_rotation_tolerance_rad: float = 0.02,
@@ -223,6 +224,8 @@ class MotionCoordinator:
             raise ValueError("poll_period_sec must be a positive finite number")
         if not math.isfinite(stop_timeout_sec) or stop_timeout_sec <= 0.0:
             raise ValueError("stop_timeout_sec must be a positive finite number")
+        if not math.isfinite(trajectory_start_timeout_sec) or trajectory_start_timeout_sec <= 0.0:
+            raise ValueError("trajectory_start_timeout_sec must be a positive finite number")
         if (
             not math.isfinite(joint_goal_tolerance_deg)
             or joint_goal_tolerance_deg <= 0.0
@@ -271,6 +274,7 @@ class MotionCoordinator:
         self._sleep = sleep
         self._poll_period_sec = poll_period_sec
         self._stop_timeout_sec = stop_timeout_sec
+        self._trajectory_start_timeout_sec = trajectory_start_timeout_sec
         self._joint_goal_tolerance_deg = joint_goal_tolerance_deg
         self._pose_goal_position_tolerance_m = pose_goal_position_tolerance_m
         self._pose_goal_rotation_tolerance_rad = pose_goal_rotation_tolerance_rad
@@ -511,6 +515,7 @@ class MotionCoordinator:
         initial_joints: tuple[float, ...] = ()
         submitted = False
         submission_event_received = False
+        observed_prestart_failure = False
         try:
             if goal.command == CommandType.MOVEJ:
                 state_status, observed_joints, state_connected = self._read_state()
@@ -614,7 +619,8 @@ class MotionCoordinator:
                 0,
                 "motion executing",
             )
-            deadline = self._monotonic() + goal.timeout_sec
+            submitted_at = self._monotonic()
+            deadline = submitted_at + goal.timeout_sec
             observed_active_trajectory = submission_event_received
             settled_since: float | None = None
             settled_joints: tuple[float, ...] = ()
@@ -691,6 +697,10 @@ class MotionCoordinator:
                 if trajectory_active is True:
                     observed_active_trajectory = True
                 completion_event = self._take_event(generation)
+                if completion_event is False and not observed_active_trajectory:
+                    observed_prestart_failure = True
+                elif observed_active_trajectory:
+                    observed_prestart_failure = False
                 if self._fast_stop_requested(generation):
                     return self._finish_after_requested_fast_stop(
                         goal_handle, generation, current_joints
@@ -748,11 +758,11 @@ class MotionCoordinator:
                         current_joints,
                         "motion completed",
                     )
-                # A short BASE MOVEL can finish between trajectory polls, or
-                # lose its SDK completion callback. Use actual TCP convergence,
-                # never inactivity alone, as independent completion evidence.
+                # A short BASE pose move can finish between trajectory polls,
+                # or lose its SDK completion callback. Use actual TCP
+                # convergence, never inactivity alone, as independent evidence.
                 pose_errors = None
-                if (goal.command == CommandType.MOVEL
+                if (goal.command in (CommandType.MOVEL, CommandType.MOVEJ_P)
                         and goal.reference_type == ReferenceType.BASE
                         and trajectory_active is False and state_connected is True
                         and observed_joints):
@@ -799,6 +809,26 @@ class MotionCoordinator:
                 else:
                     settled_since = None
                     settled_joints = ()
+                now = self._monotonic()
+                start_deadline = submitted_at + self._trajectory_start_timeout_sec
+                if (not observed_active_trajectory and trajectory_active is False
+                        and state_connected is True and now >= start_deadline and now < deadline):
+                    reason = (
+                        "controller reported trajectory failure before motion became active"
+                        if observed_prestart_failure
+                        else "motion trajectory did not become active before startup timeout"
+                    )
+                    detail = (f"{reason}; observed_active=False trajectory_active=False "
+                              f"completion_event={completion_event}; {pose_detail}")
+                    self._log("warn", detail)
+                    return self._fast_controlled_stop(
+                        goal_handle,
+                        generation,
+                        goal,
+                        TerminalState.ABORTED,
+                        current_joints,
+                        detail,
+                    )
                 if self._monotonic() >= deadline:
                     detail = (f"motion timeout: observed_active={observed_active_trajectory} "
                               f"trajectory_active={trajectory_active} "
