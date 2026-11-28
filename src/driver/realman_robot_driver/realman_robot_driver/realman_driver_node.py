@@ -687,8 +687,21 @@ class RealManDriverNode(Node):
     def _run_tool_power(self, enabled: bool, task_token: str, response: Any) -> Any:
         voltage_type = 3 if enabled else 0
         command_id = ""
+        started = time.perf_counter()
+        phase = "lease"
+        phase_started = started
+        phase_ms: dict[str, float] = {}
+        actual_voltage_type: int | None = None
+
+        def finish_phase(next_phase: str) -> None:
+            nonlocal phase, phase_started
+            phase_ms[phase] = (time.perf_counter() - phase_started) * 1000.0
+            phase = next_phase
+            phase_started = time.perf_counter()
+
         try:
             command_id = self.arm_ownership.acquire_external(self.arm_id, task_token)
+            finish_phase("set_voltage")
             status = self.adapter.set_tool_voltage(voltage_type)
             if status != 0:
                 state = self._tool_power_state(
@@ -700,6 +713,7 @@ class RealManDriverNode(Node):
                 response.message = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
                 return response
 
+            finish_phase("voltage_readback")
             read_status, actual_voltage_type = self.adapter.tool_voltage()
             success = read_status == 0 and actual_voltage_type == voltage_type
             message = "tool voltage verified" if success else (
@@ -713,6 +727,7 @@ class RealManDriverNode(Node):
             )
             response.success = success
             response.message = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+            finish_phase("release_ownership")
         except ValueError as error:
             state = self._tool_power_state(None, available=False, message=str(error))
             response.success = False
@@ -725,6 +740,21 @@ class RealManDriverNode(Node):
         finally:
             if command_id:
                 self.arm_ownership.release_external(self.arm_id, command_id)
+            phase_ms[phase] = (time.perf_counter() - phase_started) * 1000.0
+            total_ms = (time.perf_counter() - started) * 1000.0
+            report = (
+                f"tool power service enabled={enabled} success={response.success} "
+                f"voltage_type={actual_voltage_type} "
+                f"lease_ms={phase_ms.get('lease', 0.0):.1f} "
+                f"set_ms={phase_ms.get('set_voltage', 0.0):.1f} "
+                f"readback_ms={phase_ms.get('voltage_readback', 0.0):.1f} "
+                f"release_ms={phase_ms.get('release_ownership', 0.0):.1f} "
+                f"phase={phase} phase_ms={phase_ms[phase]:.1f} total_ms={total_ms:.1f}"
+            )
+            if response.success:
+                self.get_logger().info(report)
+            else:
+                self.get_logger().warning(report)
         return response
 
     def _controller_info(
