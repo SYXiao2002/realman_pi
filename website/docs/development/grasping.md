@@ -10,6 +10,7 @@ description: 纯 Python/CUDA WebSocket 抓取服务、左右腕配置、右臂�
 `src/pose6d/pose6d/` 包含独立的单帧 6D 位姿服务，支持 FoundationPose 与 WAPR 两种后端、二值 mask 和 RGB-D 数据校验、原始 OBJ 轮廓与深度筛查、观测绑定、吸盘几何和服务端点动状态机。算法服务的二进制 WebSocket 使用 `grasp_protocol` 的有界 MessagePack 编码；模型由 OBJ 文件的 SHA-256 标识。筛查阈值未校准时返回 `insufficient_evidence`，不会把网络分数当作概率。筛查通过也不能证明位姿正确。
 
 `config/docker/compose.pose6d.yaml` 和相邻 FoundationPose 仓库的 `docker/pose6d-server.Dockerfile` 定义独立 GPU 镜像，默认从相邻的 `FoundationPose` 目录读取构建源，并只读挂载权重与已登记的 OBJ。当前注册 `eu_plug` 和 `eu_plug_1124`；`/6d_pose.html` 提供“采集分割对象”“解算 OBJ”和“位姿算法”三个下拉框；算法可选 FoundationPose 或 WAPR，解算 OBJ 从 bridge 配置加载可用模型，默认选择 `eu_plug_1124`（`eu-plug-1124mtl.obj`）。一次采集和自动分割后，可以保留同一 RGB-D、实例和 Mask，反复切换 OBJ 解算。每次解算请求独立携带 object ID，server 按 ID 和 OBJ SHA-256 加载对应网格，GPU worker 每次只保留当前算法与网格运行时。两种算法共用 `register/result` WebSocket、模型 SHA-256 校验和同一历史归档；WAPR 的 `score` 是组级 `score_6d`，由 `score_type: wapr_score_6d` 标识。WAPR 的 `vis_score.png` 显示按 WBPS `within_group` 排序的前十候选，每行标注候选 ID、`within_group`、`between_group` 和组级 `score_6d`；前端明确标出这些分数的含义，不把它们当作 FP scorer logit。可通过 Compose 文件中的 `POSE6D_*` 变量调整来源；服务默认只绑定本机 WebSocket 8092 和历史 HTTP 8095 端口。算法服务、历史存储和查看页面均由 FoundationPose 仓库维护；本仓库保留 ROS 客户端和 `/6d_pose_history/` 同源代理。`eu_plug_1124` 的 4 个吸盘接触区域从 `eu-plug-1124mtl_grasps.json` 加载，通过 `annotation_object_id: eu-plug-1124mtl` 校验标注身份；解算后可审阅和选择吸取方式，并沿用工作区验证与人工复核流程。历史通过专用持久化 volume 保存，主页面和 `/6d_pose.html` 均提供入口。
+WAPR 批量行显示组级 `score_6d`、所选候选的 `within_group` 与对应 `between_group`，并为每个成功实例显示最高分候选的 `vis_score` 缩略图；点选实例后，主预览区也会像单实例解算一样显示该图。每条历史记录保存完整 `vis_score.png`，历史详情页同时展示最高分候选和前十候选。`wapr_reliability.minimum_within_group` 默认为 10；批量实例的 `within_group` 低于该值时，位姿标记为低可靠，所有吸取方式均标灰，即使其 IK、workspace 和吸取走廊检查通过也不会标成可用绿色。达到阈值（含等于）且至少一种吸取方式在准备位和吸取位均有软限位内 IK 解、workspace 通过且吸取走廊为 `clear` 时，其 `#XX` 才会标绿。
 
 ROS 包 `pose6d_bridge` 和 `/6d_pose.html` 实现采集、冻结观测、下载 RGB、上传单通道 8 位 PNG mask、单帧推理和相机系点云/OBJ/吸盘审阅。Mask 必须与下载 RGB 来自同一观测且分辨率一致；页面提醒操作者确认来源，系统不能从文件内容证明这一点。服务端预注册模型，请求传递模型 ID 与哈希。`pose6d_bridge` 在主 Compose 的 `pose6d` profile 中，参数位于 `config/ros/pose6d_bridge.yaml`。2026-11-10 已从真实 `/6d_pose.html` 页面完成 right wrist RGB-D 采集，RGB 与 Depth 为 848×530，frame 为 `camera_right_color_optical_frame`，标定状态为 `available`。
 
@@ -17,17 +18,17 @@ ROS 包 `pose6d_bridge` 和 `/6d_pose.html` 实现采集、冻结观测、下载
 
 每次 6D 解算完成，bridge 按物体位姿和吸盘接触标注生成各吸取方式，再以 `T_contact_tcp` 和 `-motion.contact_offset_m` 计算最终吸取 TCP。它使用冻结的 `T_base_camera` 将 TCP 转到当前机械臂自身的 BASE，再在本进程直接调用官方 `rm_algo_inverse_kinematics_all(NULL, params)`。工具变换使用 `realman_coordinates.yaml` 中当前运动工具的法兰→TCP 配置；bridge 先从目标 TCP 位姿移除该工具变换，得到 BASE 下的法兰目标。此检查不连接控制器，也不执行运动。
 
-bridge 启动时通过官方 Python SDK 初始化 RM65 标准型的离线算法参数，设置零安装角和 identity BASE/work/tool 坐标系；不创建机械臂句柄。输入位姿平移单位为米、欧拉角为弧度；捕获时冻结的六轴关节角作为 `q_in` 参考，单位转成度。每个吸取候选分别检查 `pregrasp` TCP 和最终吸取 TCP，SDK 每次返回至多 8 个分支；bridge 只使用 `result` 和 `num` 判断各自可达性，不使用其解角度驱动机械臂。
+bridge 启动时通过官方 Python SDK 初始化 RM65 标准型的离线算法参数，设置零安装角和 identity BASE/work/tool 坐标系；不创建机械臂句柄。输入位姿平移单位为米、欧拉角为弧度；捕获时冻结的六轴关节角作为 `q_in` 参考，单位转成度。每个吸取候选分别检查 `pregrasp` TCP 和最终吸取 TCP，SDK 每次返回至多 8 个分支；bridge 会逐一调用官方关节位置限位检查，只把限位内分支计入 `valid_solution_count`。全解接口返回分支数本身不代表有可执行分支；若所有分支都超软限位，页面会标明原因，准备位或自动吸取动作会在发运动前立即拒绝。
 
-结果的每个 `grasps[]` 携带 `pregrasp_ik` 和最终吸取位 `analytic_ik` 两份状态，字段均为 `{checked, reachable, valid_solution_count, reason}`。两者都有解时页面显示“有解”；只有一处无解时注明 `pregrasp无解` 或 `最终无解`；两处均无解时显示“pregrasp和最终都无解”。检查未完成会显示对应位置及原因，不会误判为无解。SDK 全解成功返回 `result=0` 和分支数；无解返回 `result=1`。此检查不经过 ROS 服务；调用方只读分支数，不依赖 SDK 的 J6 整圈代表解。吸取位/准备位的 `tcp_targets` 同时包含后端算好的 frame、XYZ 毫米值和 RPY 度值，前端仅格式化展示，选择吸取方式不会发起 IK 请求或运动。
+结果的每个 `grasps[]` 携带 `pregrasp_ik` 和最终吸取位 `analytic_ik` 两份状态，字段均为 `{checked, reachable, valid_solution_count, reason}`。两处都有至少一个限位内分支时页面显示“有解”；限位外分支不再误报为可达。此离线检查仍不验证 MOVEJ_P 的完整轨迹、障碍物或关节连续性。吸取位/准备位的 `tcp_targets` 同时包含后端算好的 frame、XYZ 毫米值和 RPY 度值，前端仅格式化展示，选择吸取方式不会发起 IK 请求或运动。
 
-解析 IK 标记用于展示，候选保留并沿用原有 workspace 排序、禁用与人工复核规则。两处目标有解只说明官方 SDK 分别返回了关节分支，不代表 MOVEJ_P 实际轨迹、接近/提升路径、障碍物或关节连续性已验证；当前 SDK 算法参数配置为 RM65 标准型，需与现场机器人和坐标配置一致。
+至少一个限位内解析 IK 分支是准备位和自动吸取动作的前置条件。它只证明目标端点存在关节解，不代表 MOVEJ_P 实际路径、接近/提升路径、障碍物或关节连续性已验证；当前 SDK 算法参数配置为 RM65 标准型，需与现场机器人和坐标配置一致。
 
 确认 `analytic_ik.checked=true` 且 `reachable=true` 后，bridge 调用 `pose6d.suction_collision.check_suction_path()` 检查法向吸取走廊；无解析 IK 或 IK 未完成时直接返回 `skipped`，不处理深度。包络为从标注接触点沿朝外法向的 **10–40 mm 区间**，即长度 30 mm 的圆柱，两端包含在内；起止距离取 `pose6d_bridge.yaml` 的 `suction_collision.start_distance_m/end_distance_m`，直径复用当前工具的 `suction.cup_diameter_m`（当前 10 mm）。它独立于 `motion.prepare_distance_m`，不额外叠加吸盘本体长度、接杆或半径膨胀，也不扩展到负距离接触压入段。
 
 检测将圆柱包围盒投影到冻结深度图，只对局部区域的原始分辨率深度反投影并连续判断点是否位于圆柱内；不使用网页降采样点云，不逐点采样运动路径，不增加 GPU 或 ROS 点云调用。**碰撞判断完全不读取 Mask，也不按目标身份排除点**：目标自身、其他物体和箱壁在 10–40 mm 区间内都参与检测；距接触点不足 10 mm 的部分通过几何起点排除。因此 Mask 缺失、漏分或误分不会直接改变本次碰撞结果；用于 FoundationPose 的 Mask 仍会影响上游位姿估计。碰撞像素的 8 邻域连通区域达到 `minimum_cluster_pixels` 时返回 `collision`，减少孤立噪声误报。旧的 `length_m/contact_tolerance_m` 配置已由起止距离替代。
 
-结果附在 `grasps[].suction_collision`，状态为 `collision`、`clear`、`unknown` 或 `skipped`。页面下拉框、提示及所选 TCP 面板显示“吸取路径上有物体”“吸取路径未发现物体”“吸取路径无法判断”或“吸取路径未检查”，前端只展示后端判定。碰撞标记与解析 IK 标记一样，仅供复核，不影响候选排序、禁用规则、运动就绪或后端执行。工作区和原有人工复核门禁继续生效。
+结果附在 `grasps[].suction_collision`，状态为 `collision`、`clear`、`unknown` 或 `skipped`。页面下拉框、提示及所选 TCP 面板显示“吸取路径上有物体”“吸取路径未发现物体”“吸取路径无法判断”或“吸取路径未检查”，前端只展示后端判定。碰撞标记仍仅供复核；限位内 IK 是准备位与自动吸取的执行前置条件。工作区和原有人工复核门禁继续生效。
 
 无碰撞命中时，检测还计算穿过这段 30 mm 圆柱的相机射线与其远边界：深度测量位于远边界之后（允许独立的 `depth_tolerance_m`，当前 2 mm），才算获得对应方向的可见证据。覆盖比例低于 `minimum_observed_fraction`、走廊出画面/在相机后方、ROI 超过 `maximum_roi_pixels` 或输入无效时返回 `unknown`；不会将深度缺失或前景遮挡直接视为畅通。此结果仅描述冻结观测中这段圆柱走廊，不包含接触点外最初 10 mm、当前位到准备位、提升、回程、全臂或遮挡后实体的碰撞判断。`elapsed_ms` 记录每个已检查候选的后端耗时；`collision_pixels` 为命中总数，不再提供依赖 Mask 的目标/环境分类计数。
 

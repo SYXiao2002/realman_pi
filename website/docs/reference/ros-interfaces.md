@@ -150,7 +150,9 @@ HTTP / WebSocket `:8765`，浏览器不直接访问 ROS。它调用上面的 Act
 | `/<arm>/coordinates/state`、`joint_states` | `std_msgs/String`、`sensor_msgs/JointState` | 校验活动 controller tool 与坐标状态，并验证新鲜、停稳的关节反馈 |
 | `127.0.0.1:8092` WebSocket | MessagePack | 独立 FoundationPose 单帧 `register()` 与几何筛查服务；容器无 ROS/机器人控制接口 |
 
-`grasps[]` 含 `pregrasp_ik` 与最终吸取位 `analytic_ik` 两个只读状态；页面按两处的有解/无解组合标记候选。`grasps[].tcp_targets` 由 bridge 提供 `{frame, suction: {xyz_mm, rpy_deg}, prepare: {xyz_mm, rpy_deg}}`，用于 TCP 数值展示；缺少目标时对应项为 `null`。有采集手眼变换时使用 BASE，否则使用相机系。两处解析 IK 均由 `pose6d_bridge` 进程直接调用官方 SDK 的 `rm_algo_inverse_kinematics_all`，传 `NULL` 句柄，不连接控制器；SDK 分支数分别转发在对应字段，不产生 ROS 服务，也不执行运动或路径检查。
+`grasps[]` 含 `pregrasp_ik` 与最终吸取位 `analytic_ik` 两个只读状态；页面按两处的限位内可达性标记候选。`grasps[].tcp_targets` 由 bridge 提供 `{frame, suction: {xyz_mm, rpy_deg}, prepare: {xyz_mm, rpy_deg}}`，用于 TCP 数值展示；缺少目标时对应项为 `null`。有采集手眼变换时使用 BASE，否则使用相机系。两处解析 IK 均由 `pose6d_bridge` 进程直接调用官方 SDK 的 `rm_algo_inverse_kinematics_all`，传 `NULL` 句柄，不连接控制器；bridge 再逐分支执行 `rm_algo_ikine_check_joint_position_limit`，`valid_solution_count` 只计入限位内解。此检查不产生 ROS 服务，也不执行运动或路径检查。
+
+`pose6d_batch_result.results[]` 为每个成功 WAPR 实例返回组级 `score`（`score_6d`）、所选候选的 `within_group`/`between_group`、`score_preview_available`、`pose_reliable`、`reliability_threshold` 和 `suction_ready`。阈值来自 `pose6d_bridge.yaml:wapr_reliability.minimum_within_group`（默认 10.0）；`within_group` 低于阈值时 `pose_reliable=false`，页面把实例和所选吸取方式标灰，且 `suction_ready=false`。归档可用时，页面显示最高分候选 `vis_score`；历史详情页可查看最高分候选和前十候选。达到阈值后，仅当至少一种吸取方式的准备位和吸取位均有软限位内 IK 解、准备位 workspace 通过且吸取路径状态为 `clear` 时 `suction_ready=true`，页面将对应 `#XX` 标绿。
 
 `grasps[].suction_collision` 在解析 IK 确认可达后由 bridge 本地计算，不增加 ROS 服务。字段包括 `status`（`collision/clear/unknown/skipped`）、`reason`、`elapsed_ms`；有效检测还提供相对接触点的 `start_distance_m/end_distance_m`（当前 0.01/0.04）、实际圆柱 `length_m/diameter_m`（当前 0.03/0.01）、`collision_pixels`、`largest_cluster_pixels`、`roi_pixels` 和可见证据比例 `observed_fraction`。`collision` 在页面标记“吸取路径上有物体”；碰撞与未知状态都只展示，候选保留原 workspace 与人工复核规则，运动入口不增加拦截。包络覆盖相机系标注接触点外沿法向的 10–40 mm，两端包含，直径复用当前吸盘工具配置。检测不读取 Mask，目标自身也参与；不再提供旧的目标/环境分类计数。缺少深度、遮挡或走廊不在视野内时不能解释为无障碍。
 
