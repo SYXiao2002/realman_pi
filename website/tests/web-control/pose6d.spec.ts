@@ -81,6 +81,10 @@ test("WAPR is selectable for a frozen SAM instance and reports its own score typ
 });
 
 test("selecting a WAPR batch row loads that instance into the 6D suction review", async ({ page }) => {
+  await page.route("**/6d_pose_history/api/records/*/preview/score", route => route.fulfill({
+    status: 200, contentType: "image/png",
+    body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64"),
+  }));
   await page.goto("6d_pose.html");
   const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
   await page.locator("#capture").click();
@@ -103,17 +107,41 @@ test("selecting a WAPR batch row loads that instance into the 6D suction review"
   expect(batch.type).toBe("pose6d_batch_infer");
   await page.evaluate(({ request, png }) => (window as any).poseSocket.emit({
     type: "pose6d_batch_result", request_id: request.request_id, observation_id: "obs-batch",
-    instance_count: 2, timings: { round_trip_ms: 20, registration_ms: 16 }, overlay: png,
+    instance_count: 2, timings: { round_trip_ms: 20, registration_ms: 16 },
     results: [0, 1].map((index) => ({ instance_id: `obs-batch:${index}`, status: "ok", score: .4 + index * .1,
+      within_group: index === 0 ? 10.0 : 9.9, between_group: 15 + index,
+      suction_ready: index === 0, suction_grasp_id: index === 0 ? "top" : undefined,
+      pose_reliable: index === 0, reliability_threshold: 10,
+      score_preview_available: true,
       history_id: String(701 + index), history_path: `/6d_pose_history/${701 + index}/`, archive_status: "complete" })),
   }), { request: batch, png });
 
-  await page.locator('#batch-results button[data-instance-id="obs-batch:0"]').click();
+  const readyRow = page.locator('#batch-results button[data-instance-id="obs-batch:0"]');
+  await expect(readyRow).toContainText("#0");
+  await expect(readyRow).toContainText("score_6d 0.4000");
+  await expect(readyRow).toContainText("within_group 10.000");
+  await expect(readyRow).toContainText("between_group 15.000");
+  await expect(readyRow).toContainText("吸取可用");
+  await expect(readyRow).toHaveAttribute("data-suction-ready", "true");
+  await expect(readyRow.locator(".pose-batch-score-preview")).toHaveAttribute(
+    "src", "/6d_pose_history/api/records/701/preview/score");
+  const idColor = await readyRow.locator(".pose-instance-id").evaluate((element) => getComputedStyle(element).color);
+  expect(idColor).toBe("rgb(22, 101, 52)");
+  const lowConfidenceRow = page.locator('#batch-results button[data-instance-id="obs-batch:1"]');
+  await expect(lowConfidenceRow).toHaveAttribute("data-suction-ready", "false");
+  await expect(lowConfidenceRow).toHaveAttribute("data-pose-reliable", "false");
+  await expect(lowConfidenceRow).toContainText("6D低可靠，吸取方式不可靠");
+  const lowIdColor = await lowConfidenceRow.locator(".pose-instance-id").evaluate((element) => getComputedStyle(element).color);
+  expect(lowIdColor).toBe("rgb(123, 133, 130)");
+  await expect(page.locator("#batch-overlay")).toHaveCount(0);
+
+  await readyRow.click();
   const select = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
   expect(select).toMatchObject({ type: "pose6d_batch_select", observation_id: "obs-batch", instance_id: "obs-batch:0" });
   await page.evaluate(({ request, png }) => (window as any).poseSocket.emit({
     type: "pose6d_result", request_id: request.request_id, observation_id: "obs-batch", result_id: "batch-review-0",
     algorithm: "wapr", algorithm_label: "WAPR", score: .4, score_type: "wapr_score_6d",
+    within_group: 10.0, between_group: 15, pose_reliable: true, reliability_threshold: 10, score_preview_available: true,
     history_id: "701", history_path: "/6d_pose_history/701/", archive_status: "complete",
     object_id: "eu_plug", suction_available: true,
     T_camera_object: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, .2], [0, 0, 0, 1]],
@@ -128,9 +156,37 @@ test("selecting a WAPR batch row loads that instance into the 6D suction review"
 
   await expect(page.locator("#overlay-caption")).toContainText("#0 · 解算结果");
   await expect(page.locator("#pose-score")).toContainText("WAPR · wapr_score_6d: 0.4000");
+  await expect(page.locator("#pose-score")).toContainText("within_group 10.000 · between_group 15.000");
+  await expect(page.locator("#score-preview")).toBeVisible();
+  await expect(page.locator("#score-preview-image")).toHaveAttribute(
+    "src", "/6d_pose_history/api/records/701/preview/score");
   await expect(page.locator("#grasp option")).toContainText("top");
   await expect(page.locator("#history-result")).toHaveAttribute("href", "/6d_pose_history/701/");
   await expect(page.locator('#batch-results button[data-instance-id="obs-batch:0"]')).toHaveAttribute("data-selected", "true");
+
+  await lowConfidenceRow.click();
+  const lowSelect = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
+  expect(lowSelect).toMatchObject({ type: "pose6d_batch_select", observation_id: "obs-batch", instance_id: "obs-batch:1" });
+  await page.evaluate(({ request, png }) => (window as any).poseSocket.emit({
+    type: "pose6d_result", request_id: request.request_id, observation_id: "obs-batch", result_id: "batch-review-low",
+    algorithm: "wapr", algorithm_label: "WAPR", score: .5, score_type: "wapr_score_6d",
+    within_group: 9.9, between_group: 16, pose_reliable: false, reliability_threshold: 10,
+    history_id: "702", archive_status: "complete", score_preview_available: true,
+    object_id: "eu_plug", suction_available: true,
+    T_camera_object: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, .2], [0, 0, 0, 1]],
+    mesh_obj: "v 0 0 0\nv .01 0 0\nv 0 .01 0\nf 1 2 3\n",
+    grasps: [{ grasp_id: "top", status: "valid", pose_reliable: false, vertical_down_angle_deg: 0,
+      workspace_valid: true, radius_m: .01, T_camera_contact: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, .2], [0, 0, 0, 1]],
+      contact_region: { radius_m: .01 }, analytic_ik: { checked: true, reachable: true },
+      pregrasp_ik: { checked: true, reachable: true }, suction_collision: { status: "clear" },
+      tcp_targets: { frame: "base", suction: { xyz_mm: [0, 0, 200], rpy_deg: [0, 0, 0] } } }],
+    screening: { status: "pass_screening", metrics: {} }, motion_ready: true, motion_reason: "review",
+    overlay: png, cloud: { xyz_m: [[0, 0, .2]], rgb: [[120, 150, 180]] },
+  }), { request: lowSelect, png });
+  await expect(page.locator("#pose-score")).toContainText("6D低可靠");
+  await expect(page.locator("#grasp option")).toContainText("6D低可靠，吸取方式不可靠");
+  const graspOptionColor = await page.locator('#grasp option[value="top"]').evaluate((element) => getComputedStyle(element).color);
+  expect(graspOptionColor).toBe("rgb(123, 133, 130)");
 });
 
 test("controller TCP selection invalidates old pose review and reports readback", async ({ page }) => {
@@ -656,6 +712,10 @@ test("suction choices display backend analytic IK and TCP values without new req
       pregrasp_ik: { checked: false, reachable: null, valid_solution_count: null, reason: "SDK_UNAVAILABLE" },
       analytic_ik: { checked: true, reachable: true, valid_solution_count: 8, reason: null },
     },
+    {
+      pregrasp_ik: { checked: true, reachable: false, valid_solution_count: 0, reason: "ALL_SOLUTIONS_OUT_OF_JOINT_LIMITS" },
+      analytic_ik: { checked: true, reachable: false, valid_solution_count: 0, reason: "ALL_SOLUTIONS_OUT_OF_JOINT_LIMITS" },
+    },
   ];
   await page.evaluate((event) => (window as any).poseSocket.emit(event), {
     type: "pose6d_result", request_id: infer.request_id, observation_id: "ik-review", result_id: "ik-result",
@@ -672,6 +732,7 @@ test("suction choices display backend analytic IK and TCP values without new req
   const labels = [
     "有解", "最终无解", "pregrasp无解", "pregrasp和最终都无解",
     "pregrasp IK 未完成检查（SDK_UNAVAILABLE）；最终有解",
+    "pregrasp和最终都无解（全解均超软关节限位）",
   ];
   const before = await page.evaluate(() => (window as any).poseSocket.sent.length);
   for (let index = 0; index < states.length; index++) {
@@ -681,6 +742,8 @@ test("suction choices display backend analytic IK and TCP values without new req
     await expect(page.locator("#tcp-target")).toContainText("XYZ (r/base_link)  987.6, 123.4, 567.8 mm");
     await expect(page.locator("#tcp-target")).toContainText("RPY (r/base_link)  10.0, 20.0, 30.0°");
   }
+  await page.locator("#review").check();
+  await expect(page.locator("#prepare")).toBeDisabled();
   expect(await page.evaluate(() => (window as any).poseSocket.sent.length)).toBe(before);
 });
 
