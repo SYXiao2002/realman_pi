@@ -99,11 +99,36 @@ class NativeIkSdkPort:
                 return unknown("SDK_INVALID_RESULT")
             if not 0 <= count <= 8:
                 return unknown("SDK_INVALID_RESULT")
+            if count == 0:
+                return {
+                    "checked": True,
+                    "reachable": False,
+                    "valid_solution_count": 0,
+                    "reason": "SDK_NO_SOLUTION",
+                }
+
+            try:
+                check_limits = self._sdk_api.rm_algo_ikine_check_joint_position_limit
+                valid_count = 0
+                for index in range(count):
+                    solution = np.asarray(result.q_solve[index], dtype=np.float64)
+                    if solution.shape != (8,) or not np.isfinite(solution).all():
+                        return unknown("SDK_INVALID_SOLUTION")
+                    solution_buffer = (ctypes.c_float * 8)(*solution.tolist())
+                    limit_status = int(check_limits(ctypes.cast(
+                        solution_buffer, ctypes.POINTER(ctypes.c_float))))
+                    if limit_status == 0:
+                        valid_count += 1
+                    elif not 1 <= limit_status <= 6:
+                        return unknown("SDK_JOINT_LIMIT_CHECK_FAILED")
+            except (AttributeError, TypeError, ValueError, OverflowError, ctypes.ArgumentError):
+                return unknown("SDK_JOINT_LIMIT_CHECK_FAILED")
+
             return {
                 "checked": True,
-                "reachable": count > 0,
-                "valid_solution_count": count,
-                "reason": None if count else "SDK_NO_SOLUTION",
+                "reachable": valid_count > 0,
+                "valid_solution_count": valid_count,
+                "reason": None if valid_count else "ALL_SOLUTIONS_OUT_OF_JOINT_LIMITS",
             }
         if status == 1:
             return {"checked": True, "reachable": False,

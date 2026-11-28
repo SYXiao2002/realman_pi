@@ -23,6 +23,14 @@ def positive(config, key):
     return float(value)
 
 
+def _known_ik_failure(ik):
+    if not isinstance(ik, dict) or ik.get("checked") is not True or ik.get("reachable") is not False:
+        return None
+    if ik.get("reason") == "ALL_SOLUTIONS_OUT_OF_JOINT_LIMITS":
+        return "all SDK IK branches exceed the configured joint limits"
+    return "the SDK reports no joint-limit-valid IK branch"
+
+
 def validate_config(config, suction):
     if config.get("enabled") is not True:
         raise ValueError("suction motion is disabled in pose6d_bridge.yaml")
@@ -47,6 +55,8 @@ def validate_config(config, suction):
         positive(config, key)
     if "read_service_timeout_sec" in config:
         positive(config, "read_service_timeout_sec")
+    if "lift_position_tolerance_m" in config:
+        positive(config, "lift_position_tolerance_m")
     for key in ("velocity_percent", "prepare_velocity_percent", "approach_velocity_percent",
                 "contact_velocity_percent", "lift_velocity_percent",
                 "home_velocity_percent", "place_velocity_percent", "return_velocity_percent"):
@@ -201,6 +211,9 @@ class MotionController:
                 grasp = next((g for g in grasps if g["grasp_id"] == command["grasp_id"]), None)
                 if grasp is None or grasp.get("status") == "deprecated":
                     raise ValueError("unknown suction grasp")
+                ik_reason = _known_ik_failure(grasp.get("pregrasp_ik"))
+                if ik_reason:
+                    raise ValueError(f"preparation target has no executable IK solution: {ik_reason}")
                 contact, normal = suction_pose(obs["T_base_camera"] @ rigid(obs["result"]["T_camera_object"]),
                                                grasp["contact_region"])
                 c = self.config
@@ -208,10 +221,12 @@ class MotionController:
                                  max_m=c["max_distance_m"], max_step_m=c["max_step_m"],
                                  position_tolerance_m=c["position_tolerance_m"], angular_tolerance_rad=c["angular_tolerance_rad"],
                                  prepare_distance_m=c["prepare_distance_m"],
-                                 contact_offset_m=c.get("contact_offset_m", 0.0))
+                                 contact_offset_m=c.get("contact_offset_m", 0.0),
+                                 lift_position_tolerance_m=c.get("lift_position_tolerance_m"))
                 self.cancel.clear()
                 self.session = {"id": uuid.uuid4().hex, "owner": owner, "jog": jog, "token": "",
                                 "observation": obs, "grasp_id": grasp["grasp_id"],
+                                "grasp": grasp,
                                 "context": frozen_context}
                 created_id = self.session["id"]
                 self.reason = "acquiring arm task lease"
@@ -283,6 +298,9 @@ class MotionController:
                 if jog.state != "ready" or not math.isclose(
                         jog.confirmed_m, self.config["prepare_distance_m"], rel_tol=0, abs_tol=1e-9):
                     raise ValueError("automatic suction can start only at the preparation position")
+                ik_reason = _known_ik_failure(session.get("grasp", {}).get("analytic_ik"))
+                if ik_reason:
+                    raise ValueError(f"suction target has no executable IK solution: {ik_reason}")
 
             self._guard()
             actual = self.port.current()

@@ -199,8 +199,12 @@ class ObservationStore:
                 if item.get("status") == "ok":
                     rigid(item.get("pose_camera_object"))
                     score = item.get("score")
-                    if type(score) not in (int, float) or not np.isfinite(score):
-                        raise ValueError("WAPR batch result score is invalid")
+                    within = item.get("within_group")
+                    between = item.get("between_group")
+                    if (type(score) not in (int, float) or not np.isfinite(score)
+                            or type(within) not in (int, float) or not np.isfinite(within)
+                            or type(between) not in (int, float) or not np.isfinite(between)):
+                        raise ValueError("WAPR batch result scores are invalid")
                 stored[instance_id] = {**item, "object_id": request["object_id"],
                                        "model_sha256": request["model_sha256"],
                                        "timings": dict(result.get("timings") or {})}
@@ -227,8 +231,12 @@ class ObservationStore:
                       "observation_id": observation_id, "object_id": item["object_id"],
                       "model_sha256": item["model_sha256"], "algorithm": "wapr",
                       "score_type": "wapr_score_6d", "T_camera_object": item["pose_camera_object"],
-                      "score": item["score"], "screening": dict(item.get("screening") or {}),
-                      "score_preview_available": item.get("score_preview_available", False),
+                      "score": item["score"], "within_group": item["within_group"],
+                      "between_group": item["between_group"],
+                      "pose_reliable": item.get("pose_reliable") is not False,
+                      "reliability_threshold": item.get("reliability_threshold"),
+                      "screening": dict(item.get("screening") or {}),
+                      "score_preview_available": item.get("score_preview_available") is True,
                       "timings": dict(item.get("timings") or {}),
                       "history_id": item.get("history_id"), "history_path": item.get("history_path"),
                       "archive_status": item.get("archive_status")}

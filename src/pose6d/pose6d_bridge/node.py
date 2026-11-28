@@ -68,6 +68,14 @@ class PoseBridge(Node):
         self.connected_clients = None  # Unknown until Web control's first socket snapshot.
         self.active_review_client = None
         self.motion_config = self.settings["motion"]
+        wapr_reliability = self.settings.get("wapr_reliability", {})
+        if not isinstance(wapr_reliability, dict):
+            raise ValueError("wapr_reliability must be a mapping")
+        minimum_within_group = wapr_reliability.get("minimum_within_group", 10.0)
+        if (type(minimum_within_group) not in (int, float)
+                or not math.isfinite(minimum_within_group) or minimum_within_group < 0):
+            raise ValueError("wapr_reliability.minimum_within_group must be finite and non-negative")
+        self.wapr_minimum_within_group = float(minimum_within_group)
         configured_models = self.settings.get("models")
         if configured_models is None:
             configured_models = {self.settings["object_id"]: {
@@ -774,30 +782,17 @@ class PoseBridge(Node):
         return self._pose_review_result(oid, object_id, model, algorithm, result,
                                         algorithm_round_trip_ms, client)
 
-    def _pose_review_result(self, oid, object_id, model, algorithm, result,
-                            algorithm_round_trip_ms, client=None):
-        algorithms = getattr(self, "algorithms", {"foundationpose": {"label": "FoundationPose"}})
-        obs = self.store.get(oid)
-        T_camera_object = np.asarray(result["T_camera_object"])
-        points = self.cloud(obs)
+    def _review_grasps(self, obs, T_camera_object, annotation):
+        """Evaluate suction IK, workspace and depth corridor for one object pose."""
         grasps = []
-        annotation = model["annotation"]
         prepare_distance = self.motion_config.get("prepare_distance_m", .04)
         if (type(prepare_distance) not in (int, float) or not math.isfinite(prepare_distance)
                 or prepare_distance <= 0):
             prepare_distance = .04
-        second_prepare_distance = self.motion_config.get("second_prepare_distance_m", .005)
-        if (type(second_prepare_distance) not in (int, float) or not math.isfinite(second_prepare_distance)
-                or second_prepare_distance < 0):
-            second_prepare_distance = .005
         contact_offset = self.motion_config.get("contact_offset_m", 0.0)
         if (type(contact_offset) not in (int, float) or not math.isfinite(contact_offset)
                 or contact_offset < 0):
             contact_offset = 0.0
-        lift_height = self.motion_config.get("lift_height_m", .05)
-        if type(lift_height) not in (int, float) or not math.isfinite(lift_height) or lift_height <= 0:
-            lift_height = .05
-        place_joints = self.motion_config.get("place_joint_degrees", [])
         for grasp in (annotation or {}).get("grasps", []):
             if grasp.get("status") == "deprecated":
                 continue
@@ -836,6 +831,47 @@ class PoseBridge(Node):
                            "T_camera_prepare_contact": prepared.tolist(),
                            "T_camera_prepare_tcp": prepared_tcp.tolist() if prepared_tcp is not None else None,
                            **assessment})
+        return grasps
+
+    @staticmethod
+    def _has_reviewable_suction(grasp):
+        """A green batch row needs executable endpoints, workspace and a clear corridor."""
+        return (grasp.get("workspace_valid") is True
+                and grasp.get("analytic_ik", {}).get("checked") is True
+                and grasp.get("analytic_ik", {}).get("reachable") is True
+                and grasp.get("pregrasp_ik", {}).get("checked") is True
+                and grasp.get("pregrasp_ik", {}).get("reachable") is True
+                and grasp.get("suction_collision", {}).get("status") == "clear")
+
+    def _pose_review_result(self, oid, object_id, model, algorithm, result,
+                            algorithm_round_trip_ms, client=None):
+        algorithms = getattr(self, "algorithms", {"foundationpose": {"label": "FoundationPose"}})
+        obs = self.store.get(oid)
+        T_camera_object = np.asarray(result["T_camera_object"])
+        points = self.cloud(obs)
+        annotation = model["annotation"]
+        prepare_distance = self.motion_config.get("prepare_distance_m", .04)
+        if (type(prepare_distance) not in (int, float) or not math.isfinite(prepare_distance)
+                or prepare_distance <= 0):
+            prepare_distance = .04
+        contact_offset = self.motion_config.get("contact_offset_m", 0.0)
+        if (type(contact_offset) not in (int, float) or not math.isfinite(contact_offset)
+                or contact_offset < 0):
+            contact_offset = 0.0
+        second_prepare_distance = self.motion_config.get("second_prepare_distance_m", .005)
+        if (type(second_prepare_distance) not in (int, float) or not math.isfinite(second_prepare_distance)
+                or second_prepare_distance < 0):
+            second_prepare_distance = .005
+        lift_height = self.motion_config.get("lift_height_m", .05)
+        if type(lift_height) not in (int, float) or not math.isfinite(lift_height) or lift_height <= 0:
+            lift_height = .05
+        place_joints = self.motion_config.get("place_joint_degrees", [])
+        grasps = self._review_grasps(obs, T_camera_object, annotation)
+        pose_reliable = result.get("pose_reliable")
+        if pose_reliable is False:
+            # A low-confidence WAPR batch pose downgrades every suction method,
+            # even when its individual IK and corridor checks pass.
+            grasps = [{**grasp, "pose_reliable": False} for grasp in grasps]
         screen = dict(result.get("screening") or {})
         overlay = screen.pop("overlay_png", None)
         result_id = result["request_id"]
@@ -871,6 +907,8 @@ class PoseBridge(Node):
                 "base_frame": self.profile["base_frame"],
                 "workspace_m": self.motion_config.get("workspace_m"),
                 "score": result["score"], "score_type": result.get("score_type", "foundationpose_best_score"),
+                **({key: result[key] for key in ("within_group", "between_group") if key in result}),
+                **({key: result[key] for key in ("pose_reliable", "reliability_threshold") if key in result}),
                 "score_preview_available": result.get("score_preview_available", algorithm == "foundationpose"),
                 "screening": screen, "grasps": grasps,
                 "object_id": object_id, "object_label": model.get("label", object_id),
@@ -961,54 +999,51 @@ class PoseBridge(Node):
         timings = result.get("timings", {})
         timings["round_trip_ms"] = round_trip_ms
         timings["instance_count"] = instance_count
-        self.store.accept_batch_result(generation, request, result)
 
         # Build per-instance output
         results_out = []
+        annotation = model_entry.get("annotation") if isinstance(model_entry, dict) else getattr(self, "annotation", None)
+        suction_enabled = (model_entry.get("suction_enabled", True)
+                           if isinstance(model_entry, dict) else True)
         for item in result.get("results", []):
             entry = {"instance_id": item["instance_id"], "status": item["status"],
                      "request_id": item.get("request_id"),
                      "history_id": item.get("history_id"),
                      "history_path": item.get("history_path"),
-                     "archive_status": item.get("archive_status")}
+                     "archive_status": item.get("archive_status"),
+                     "score_preview_available": item.get("score_preview_available") is True}
             if item["status"] == "ok":
                 entry["score"] = item["score"]
+                entry["within_group"] = item["within_group"]
+                entry["between_group"] = item["between_group"]
+                reliability = self.settings.get("wapr_reliability", {})
+                threshold = getattr(self, "wapr_minimum_within_group",
+                                    reliability.get("minimum_within_group", 10.0))
+                pose_reliable = item["within_group"] >= threshold
+                entry["pose_reliable"] = pose_reliable
+                entry["reliability_threshold"] = threshold
                 entry["T_camera_object"] = item["pose_camera_object"]
-                entry["screening_status"] = (item.get("screening") or {}).get("status")
+                entry["pose_camera_object"] = item["pose_camera_object"]
+                entry["screening"] = item.get("screening") or {}
+                entry["screening_status"] = entry["screening"].get("status")
+                checks = (self._review_grasps(obs, np.asarray(item["pose_camera_object"]), annotation)
+                          if annotation is not None and suction_enabled else [])
+                ready = next((grasp for grasp in checks if self._has_reviewable_suction(grasp)), None)
+                entry["suction_ready"] = self.motion_config.get("enabled") is True and ready is not None
+                entry["suction_ready"] = entry["suction_ready"] and pose_reliable
+                if entry["suction_ready"]:
+                    entry["suction_grasp_id"] = ready["grasp_id"]
             else:
                 entry["reason"] = item.get("reason", "unknown")
+                entry["suction_ready"] = False
             results_out.append(entry)
-
-        # Build overlay: colorize each instance mask with score annotation
-        overlay = cv2.cvtColor(obs["rgb"].copy(), cv2.COLOR_RGB2BGR)
-        for item in result.get("results", []):
-            iid = item["instance_id"]
-            if item["status"] != "ok":
-                continue
-            try:
-                inst = self.store.instance(oid, iid)
-            except ValueError:
-                continue
-            mask = inst.get("mask")
-            if mask is None:
-                continue
-            color = ((int(hashlib.sha256(iid.encode()).hexdigest()[:2], 16),
-                      int(hashlib.sha256(iid.encode()).hexdigest()[2:4], 16),
-                      int(hashlib.sha256(iid.encode()).hexdigest()[4:6], 16)))
-            layer = overlay.copy()
-            layer[mask != 0] = color
-            overlay = cv2.addWeighted(overlay, .7, layer, .3, 0)
-            # Annotate score at mask centroid
-            ys, xs = np.nonzero(mask)
-            if len(xs) and len(ys):
-                cx, cy = int(xs.mean()), int(ys.mean())
-                label = f"{item['score']:.3f}"
-                cv2.putText(overlay, label, (cx - 20, cy), cv2.FONT_HERSHEY_SIMPLEX, .6, (255, 255, 255), 2)
-
+        result["results"] = results_out
+        self.store.accept_batch_result(generation, request, result)
+        for item in results_out:
+            item.pop("pose_camera_object", None)
         return {"type": "pose6d_batch_result", "observation_id": oid,
                 "object_id": object_id, "instance_count": instance_count,
-                "results": results_out, "timings": timings,
-                "overlay": image_url(overlay)}
+                "results": results_out, "timings": timings}
 
 
 def main():

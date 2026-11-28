@@ -162,6 +162,41 @@ def test_jog_blocks_if_actual_tcp_drifted():
     assert session.state == "blocked"
 
 
+def _jog_session_at_suction_position():
+    contact_frame = np.diag([1., -1., -1., 1.])
+    session = JogSession(contact_frame, [0, 0, 1], np.eye(4), min_m=-.01, max_m=.05,
+                         max_step_m=.01, position_tolerance_m=.002,
+                         angular_tolerance_rad=.035, lift_position_tolerance_m=.005)
+    prepare = session.prepare()
+    session.finish(True, prepare)
+    second_prepare = session.begin_auto_suction(prepare, .01)
+    session.finish_auto_distance(second_prepare)
+    contact = session.begin_auto_distance(0.0)
+    session.finish_auto_distance(contact)
+    lift_target = session.begin_lift(contact, .1)
+    return session, lift_target
+
+
+def test_vertical_lift_has_a_separate_bounded_position_tolerance():
+    session, lift_target = _jog_session_at_suction_position()
+    actual = lift_target.copy()
+    actual[0, 3] += .004
+
+    session.finish_lift(actual)
+
+    assert session.state == "lifted"
+
+
+def test_vertical_lift_reports_position_and_angle_errors_above_its_tolerance():
+    session, lift_target = _jog_session_at_suction_position()
+    actual = lift_target.copy()
+    actual[0, 3] += .006
+
+    with pytest.raises(ValueError, match=r"vertical lift pose: position_error_m=0\.006000 \(limit 0\.005000\)"):
+        session.finish_lift(actual)
+    assert session.state == "lifting"
+
+
 def test_observation_freezes_data_and_rejects_stale_result():
     store = ObservationStore()
     rgb = np.zeros((2, 2, 3), np.uint8)
@@ -221,9 +256,10 @@ def test_batch_result_can_be_selected_as_the_current_pose_review():
         pose[0, 3] = index * .1
         results.append({"instance_id": instance_id, "status": "ok", "request_id": f"history-{index}",
                         "pose_camera_object": pose.tolist(), "score": .4 + index * .1,
+                        "within_group": .8 + index * .01, "between_group": 12. + index,
                         "screening": {"status": "pass_screening", "metrics": {}},
                         "history_id": str(index + 1), "history_path": f"/6d_pose_history/{index + 1}/",
-                        "archive_status": "complete"})
+                        "archive_status": "complete", "score_preview_available": True})
     store.accept_batch_result(generation, request, {
         "type": "batch_result", "request_id": request["request_id"], "observation_id": oid,
         "algorithm": "wapr", "results": results, "timings": {"round_trip_ms": 20.},
@@ -235,6 +271,9 @@ def test_batch_result_can_be_selected_as_the_current_pose_review():
     assert item["history_id"] == "2"
     assert pose_result["algorithm"] == "wapr"
     assert pose_result["score_type"] == "wapr_score_6d"
+    assert pose_result["within_group"] == pytest.approx(.81)
+    assert pose_result["between_group"] == pytest.approx(13.)
+    assert pose_result["score_preview_available"] is True
     assert pose_result["T_camera_object"][0][3] == pytest.approx(.1)
     assert obs["result"] == pose_result
 
@@ -397,6 +436,43 @@ def test_motion_controller_prepare_jog_crosses_zero_with_rotated_tcp():
     assert port.released == []
     assert controller.stop("client", prepared["session_id"])["lease_retained"] is False
     assert port.released == ["token"]
+
+
+def test_motion_controller_rejects_preparation_with_no_joint_limit_valid_ik():
+    controller, port, _obs, _config = motion_setup()
+    controller.review[2][0]["pregrasp_ik"] = {
+        "checked": True,
+        "reachable": False,
+        "valid_solution_count": 0,
+        "reason": "ALL_SOLUTIONS_OUT_OF_JOINT_LIMITS",
+    }
+
+    with pytest.raises(ValueError, match="all SDK IK branches exceed the configured joint limits"):
+        controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
+                            "grasp_id": "g1", "review_confirmed": True}, lambda _event: None)
+
+    assert port.commands == []
+    assert port.busy is False
+    assert controller.status()["session_id"] == ""
+
+
+def test_auto_suction_rejects_known_unreachable_final_pose_before_power_or_motion():
+    controller, port, _obs, _config = motion_setup()
+    prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
+                                   "grasp_id": "g1", "review_confirmed": True}, lambda _event: None)
+    controller.session["grasp"]["analytic_ik"] = {
+        "checked": True,
+        "reachable": False,
+        "valid_solution_count": 0,
+        "reason": "ALL_SOLUTIONS_OUT_OF_JOINT_LIMITS",
+    }
+
+    with pytest.raises(ValueError, match="suction target has no executable IK solution"):
+        controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]}, lambda _event: None)
+
+    assert port.commands == ["movej_p"]
+    assert port.operations == [("movej_p", 10)]
+    assert controller.status()["state"] == "ready"
 
 
 @pytest.mark.parametrize("home_source", ["controller", "yaml"])
