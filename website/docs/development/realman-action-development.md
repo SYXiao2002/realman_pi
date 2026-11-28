@@ -116,9 +116,9 @@ IDL 文件是唯一权威来源，字段含义如下。数组长度错误、NaN/
 
 | `terminal_state` | `success` | 语义 |
 | --- | --- | --- |
-| `SUCCEEDED=0` | `true` | 已提交、观察到 active 后回到 inactive，且完成证据满足命令类型 |
+| `SUCCEEDED=0` | `true` | 已提交、观察到 active 后回到 inactive，且完成证据满足命令类型；BASE `MOVEL`/`MOVEJ_P` 也可凭停稳后的 TCP FK 证明 |
 | `CANCELED=1` | `false` | Action cancel 被接受，SDK immediate stop 成功并确认停止 |
-| `ABORTED=2` | `false` | 参数、连接、SDK、轨迹错误、停止失败或安全 lockout |
+| `ABORTED=2` | `false` | 参数、连接、SDK、轨迹错误、启动未被观察到、停止失败或安全 lockout |
 | `TIMEOUT=3` | `false` | deadline 到期，slow-stop 成功但未能在期限内完成正常目标 |
 
 所有结果保留 `api2_status` 和人可读 `message`。`api2_status=0` 只表示对应 SDK 操作
@@ -161,12 +161,14 @@ IDL 文件是唯一权威来源，字段含义如下。数组长度错误、NaN/
    - 连接没有丢失，且没有发生 stop/cancel/timeout；
    - `MOVEJ` 的六个最终关节都在 `joint_goal_tolerance_deg` 内；
    - `MOVEL`/`MOVEJ_P` 的常规路径具备事件与 active-to-inactive 证据。
-   对 BASE `MOVEL`，另一个完成路径是在轨迹 inactive、连接正常、坐标门禁允许时，
+   对 BASE `MOVEL` 和 `MOVEJ_P`，另一个完成路径是在轨迹 inactive、连接正常、坐标门禁允许时，
    用新读取的六轴关节做当前 TCP 正解，与 BASE 目标的位置和四元数比较。位置、旋转误差须持续
    满足 `realman_motion.yaml` 的 `pose_goal_position_tolerance_m`、
    `pose_goal_rotation_tolerance_rad`，且所有关节在 `pose_goal_settle_sec` 内稳定。
    这条路径可处理漏报完成事件、短动作 active 窗口漏采样；不适用于 WORK/TOOL 或连接轨迹。
    取消、停止、断线、FK 错误和轨迹仍 active 时不会返回成功；缺少完整事件证据仍须恢复事件通道。
+   若提交后在 `trajectory_start_timeout_sec`（当前逐臂配置 1 秒）内始终没有观察到轨迹 active，
+   驱动会受控停止并提前返回 `ABORTED`，不再等完整动作超时。
    feedback/超时日志包含 active 观测、当前轨迹、完成事件和最近的 TCP 误差。
    通信异常触发快速停止时，结果保留初始故障与 `initial_api2_status`；若停止确认也失败，
    会追加停止阶段原因，避免后续错误覆盖最初的通信故障。
