@@ -23,6 +23,87 @@ async function completeSegment(page: any, observationId: string) {
   return request;
 }
 
+test("continuous suction uses the selected WAPR OBJ and streams fresh frames", async ({ page }) => {
+  await page.goto("6d_pose.html");
+  await page.evaluate(() => (window as any).poseSocket.emit({
+    type: "pose6d_frames", arm: "r", available: false,
+    pose6d_models: [
+      { object_id: "eu_plug", label: "欧规插头", default: true },
+      { object_id: "eu_plug_1124", label: "欧规插头 1124", mesh_file: "eu-plug-1124mtl.obj", default: false },
+    ],
+  }));
+  await page.locator("#object").selectOption("eu_plug_1124");
+  await page.locator("#continuous-toggle").click();
+  const start = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
+  expect(start).toMatchObject({ type: "pose6d_continuous_start", object_id: "eu_plug_1124" });
+  await page.evaluate(({ request, runId }) => (window as any).poseSocket.emit({
+    type: "pose6d_continuous_status", request_id: request.request_id, run_id: runId,
+    state: "running", stage: "capture", cycle: 1, success_count: 0, miss_count: 0, empty_count: 0,
+    message: "第 1 轮：采集新帧",
+  }), { request: start, runId: "continuous-1" });
+  await expect(page.locator("#continuous-toggle")).toHaveText("停止持续吸取");
+  await expect(page.locator("#continuous-status")).toContainText("第 1 轮");
+
+  const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+  await page.evaluate(({ request, runId, png }) => (window as any).poseSocket.emit({
+    type: "pose6d_capture", request_id: request.request_id, run_id: runId, cycle: 1,
+    observation_id: "continuous-observation", object_id: "eu_plug", rgb: png, depth: png,
+    profile: "right_wrist", width: 1, height: 1, camera_frame: "camera", calibration: "available",
+  }), { request: start, runId: "continuous-1", png });
+  await expect(page.locator("#rgb")).toHaveAttribute("src", png);
+  expect(await page.evaluate(() => (window as any).poseSocket.sent.some((item: any) => item.type === "pose6d_segment"))).toBe(false);
+
+  await page.locator("#continuous-toggle").click();
+  const stop = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
+  expect(stop).toMatchObject({ type: "pose6d_continuous_stop", run_id: "continuous-1" });
+  await page.evaluate(({ request, runId }) => (window as any).poseSocket.emit({
+    type: "pose6d_continuous_status", request_id: request.request_id, run_id: runId,
+    state: "stopped", cycle: 1, success_count: 0, miss_count: 0, empty_count: 0,
+    message: "持续吸取已停止",
+  }), { request: start, runId: "continuous-1" });
+  await expect(page.locator("#continuous-toggle")).toHaveText("开始持续吸取");
+
+  await page.locator("#continuous-toggle").click();
+  const secondStart = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
+  expect(secondStart).toMatchObject({ type: "pose6d_continuous_start", object_id: "eu_plug_1124" });
+  await page.evaluate(({ request }) => (window as any).poseSocket.emit({
+    type: "pose6d_continuous_status", request_id: request.request_id, run_id: "continuous-2",
+    state: "running", stage: "capture", cycle: 1, success_count: 0, miss_count: 0, empty_count: 0,
+    message: "第 1 轮：采集新帧",
+  }), { request: secondStart });
+  await page.evaluate(({ request, png }) => (window as any).poseSocket.emit({
+    type: "pose6d_capture", request_id: request.request_id, run_id: "continuous-2", cycle: 1,
+    observation_id: "continuous-observation-2", object_id: "eu_plug_1124", object_label: "欧规插头 1124",
+    rgb: png, depth: png,
+    profile: "right_wrist", width: 1, height: 1, camera_frame: "camera", calibration: "available",
+  }), { request: secondStart, png });
+  await expect(page.locator("#rgb")).toHaveAttribute("src", png);
+  await expect(page.locator("#observation")).toContainText("欧规插头 1124");
+});
+
+test("WAPR batch can be started from the page for a single segmented instance", async ({ page }) => {
+  await page.goto("6d_pose.html");
+  await page.locator("#capture").click();
+  const capture = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
+  const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+  await page.evaluate(({ request, png }) => (window as any).poseSocket.emit({
+    type: "pose6d_capture", request_id: request.request_id, observation_id: "single-batch",
+    object_id: "eu_plug", rgb: png, depth: png, profile: "right_wrist", width: 1, height: 1,
+    camera_frame: "camera", calibration: "available",
+  }), { request: capture, png });
+  const segment = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
+  await page.evaluate((event) => (window as any).poseSocket.emit(event), {
+    type: "pose6d_instances", request_id: segment.request_id, observation_id: "single-batch", status: "ok",
+    detections: [{ instance_id: "single-batch:0", detection_id: "0", status: "ok", class_name: "eu",
+      confidence: .9, bbox: [0, 0, 1, 1], valid_depth_pixels: 4, mask_pixels: 4 }], timings: {},
+  });
+  await expect(page.locator("#batch-infer")).toBeEnabled();
+  await page.locator("#batch-infer").click();
+  expect(await page.evaluate(() => (window as any).poseSocket.sent.at(-1))).toMatchObject({
+    type: "pose6d_batch_infer", observation_id: "single-batch",
+  });
+});
+
 test("WAPR is selectable for a frozen SAM instance and reports its own score type", async ({ page }) => {
   await page.route("**/6d_pose_history/api/records/123/preview/score", route => route.fulfill({
     status: 200, contentType: "image/png",
@@ -97,7 +178,7 @@ test("selecting a WAPR batch row loads that instance into the 6D suction review"
   const segment = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
   await page.evaluate(({ request }) => (window as any).poseSocket.emit({
     type: "pose6d_instances", request_id: request.request_id, observation_id: "obs-batch", status: "ok",
-    timings: {}, detections: [0, 1].map((index) => ({ instance_id: `obs-batch:${index}`, detection_id: String(index),
+    timings: {}, detections: [0, 1, 2].map((index) => ({ instance_id: `obs-batch:${index}`, detection_id: String(index),
       class_name: "eu", confidence: .9, bbox: [0, 0, 1, 1], status: "ok", sam_score: .95,
       sam_predict_ms: 1, valid_depth_pixels: 4, mask_pixels: 4 })),
   }), { request: segment });
@@ -107,11 +188,14 @@ test("selecting a WAPR batch row loads that instance into the 6D suction review"
   expect(batch.type).toBe("pose6d_batch_infer");
   await page.evaluate(({ request, png }) => (window as any).poseSocket.emit({
     type: "pose6d_batch_result", request_id: request.request_id, observation_id: "obs-batch",
-    instance_count: 2, timings: { round_trip_ms: 20, registration_ms: 16 },
-    results: [0, 1].map((index) => ({ instance_id: `obs-batch:${index}`, status: "ok", score: .4 + index * .1,
+    instance_count: 3, timings: { round_trip_ms: 20, registration_ms: 16 },
+    results: [0, 1, 2].map((index) => ({ instance_id: `obs-batch:${index}`, status: "ok", score: .4 + index * .1,
       within_group: index === 0 ? 10.0 : 9.9, between_group: 15 + index,
-      suction_ready: index === 0, suction_grasp_id: index === 0 ? "top" : undefined,
-      pose_reliable: index === 0, reliability_threshold: 10,
+      suction_candidate_ready: index !== 1, suction_ready: index !== 1,
+      suction_grasp_id: index !== 1 ? "top" : undefined,
+      screening_status: index === 2 ? "insufficient_evidence" : "pass_screening",
+      suction_block_reason: index === 2 ? "WAPR screening 未通过：insufficient_evidence" : undefined,
+      pose_reliable: index !== 1, reliability_threshold: 10,
       score_preview_available: true,
       history_id: String(701 + index), history_path: `/6d_pose_history/${701 + index}/`, archive_status: "complete" })),
   }), { request: batch, png });
@@ -133,6 +217,11 @@ test("selecting a WAPR batch row loads that instance into the 6D suction review"
   await expect(lowConfidenceRow).toContainText("6D低可靠，吸取方式不可靠");
   const lowIdColor = await lowConfidenceRow.locator(".pose-instance-id").evaluate((element) => getComputedStyle(element).color);
   expect(lowIdColor).toBe("rgb(123, 133, 130)");
+  const screeningRow = page.locator('#batch-results button[data-instance-id="obs-batch:2"]');
+  await expect(screeningRow).toHaveAttribute("data-suction-candidate-ready", "true");
+  await expect(screeningRow).toHaveAttribute("data-suction-ready", "true");
+  await expect(screeningRow).toContainText("吸取可用");
+  await expect(screeningRow).toContainText("screening insufficient_evidence（仅诊断）");
   await expect(page.locator("#batch-overlay")).toHaveCount(0);
 
   await readyRow.click();
@@ -489,7 +578,8 @@ test("reviewed suction motion sends only signed steps and displays confirmed dis
   }, prepare.request_id);
   await expect(page.locator("#distance")).toHaveValue("40.0");
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  expect(await page.evaluate(() => (window as any).poseSocket.sent.map((item: any) => item.type).filter((type: string) => !type.startsWith("tool_power_"))))
+  expect(await page.evaluate(() => (window as any).poseSocket.sent.map((item: any) => item.type)
+    .filter((type: string) => !type.startsWith("tool_power_") && type !== "pose6d_continuous_status")))
     .toEqual(["pose6d_capture", "pose6d_segment", "pose6d_infer", "pose6d_prepare"]);
   await page.locator("#step").fill("50");
   await page.locator("#minus").click();
@@ -501,7 +591,8 @@ test("reviewed suction motion sends only signed steps and displays confirmed dis
   await expect(page.locator("#distance")).toHaveValue("-10.0");
   await page.evaluate(() => (window as any).poseSocket.emit({ type: "pose6d_motion", session_id: "session-2",
     state: "ready", busy: false, confirmed_mm: 40, auto_suction_ready: true, lease_retained: true }));
-  await expect(page.locator("#auto-vacuum")).toContainText("MOVEJ 回初始姿态，确认到位后 MOVEJ 放置");
+  await expect(page.locator("#auto-vacuum")).toContainText("确认吸住则回初始姿态、放置、关吸盘并回初始姿态");
+  await expect(page.locator("#auto-vacuum")).toContainText("明确未吸住则关吸盘、回初始姿态");
   await expect(page.locator("#auto-path")).toContainText("MOVEJ 回初始姿态（YAML） → 确认到位 → MOVEJ 放置");
   await expect(page.locator("#auto-path")).toContainText("关闭吸盘 → MOVEJ 回初始姿态");
   await expect(page.locator("#auto-path")).toContainText("初始关节角 [9.760, 11.964, 106.229, -1.437, 54.787, 10.141]°");
@@ -619,7 +710,8 @@ test("workspace uses capture-time BASE transform, toggles without robot commands
   await page.evaluate(() => (window as any).poseSocket.emit({ type: "pose6d_frames", arm: "r", available: false, message: "feedback gap" }));
   expect((await page.locator("#viewer").screenshot()).equals(visible)).toBe(true);
   const sent = await page.evaluate(() => (window as any).poseSocket.sent);
-  expect(sent.map((request: any) => request.type).filter((type: string) => !type.startsWith("tool_power_"))).toEqual([
+  expect(sent.map((request: any) => request.type)
+    .filter((type: string) => !type.startsWith("tool_power_") && type !== "pose6d_continuous_status")).toEqual([
     "pose6d_capture", "pose6d_segment", "pose6d_capture", "pose6d_segment",
   ]);
   await capture(null);
