@@ -8,9 +8,12 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import struct
 import threading
 import time
+import traceback
+import uuid
 
 import cv2
 import numpy as np
@@ -30,7 +33,8 @@ from grasp_bridge.profiles import camera_identity, default_config_root, load_pro
 from grasp_bridge.rgbd import image_array, rectify_color, register_depth, validate_timing
 from grasp_protocol.wire import MAX_MESSAGE_BYTES, packb, unpackb
 from pose6d.geometry import configured_transform, suction_pose, tcp_target
-from pose6d.motion import MotionController
+from pose6d.continuous import MissedTargetCooldown
+from pose6d.motion import MotionController, validate_config
 from pose6d.observation import ObservationStore
 from pose6d.scoring import assess_prepare_pose
 from pose6d.suction_collision import check_suction_path
@@ -40,6 +44,25 @@ from .native_ik import NativeIkSdkPort, tcp_targets
 WEB_EVENT_LIMIT = 8 * 1024 * 1024
 VISION_LOG_MAX_BYTES = 10 * 1024 * 1024
 VISION_LOG_BACKUPS = 5
+
+
+def validate_continuous_config(config):
+    if not isinstance(config, dict):
+        raise ValueError("continuous_suction must be a mapping")
+    defaults = {"miss_cooldown_cycles": 3, "miss_cooldown_distance_m": .04,
+                "empty_scene_wait_sec": .75, "service_retry_wait_sec": 1.5,
+                "maximum_consecutive_service_failures": 3}
+    result = {**defaults, **config}
+    if type(result["miss_cooldown_cycles"]) is not int or result["miss_cooldown_cycles"] < 1:
+        raise ValueError("miss_cooldown_cycles must be a positive integer")
+    if (type(result["maximum_consecutive_service_failures"]) is not int
+            or result["maximum_consecutive_service_failures"] < 1):
+        raise ValueError("maximum_consecutive_service_failures must be a positive integer")
+    for key in ("miss_cooldown_distance_m", "empty_scene_wait_sec", "service_retry_wait_sec"):
+        value = result[key]
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{key} must be positive and finite")
+    return result
 
 
 def image_url(image):
@@ -68,6 +91,14 @@ class PoseBridge(Node):
         self.connected_clients = None  # Unknown until Web control's first socket snapshot.
         self.active_review_client = None
         self.motion_config = self.settings["motion"]
+        self.continuous_config = validate_continuous_config(self.settings.get("continuous_suction", {}))
+        self.continuous_lock = threading.RLock()
+        self.continuous_stop = threading.Event()
+        self.continuous_run = None
+        self.continuous_last = {"type": "pose6d_continuous_status", "state": "idle", "run_id": "",
+                                "cycle": 0, "success_count": 0, "miss_count": 0, "empty_count": 0,
+                                "message": "持续吸取未运行"}
+        self.continuous_rng = random.SystemRandom()
         wapr_reliability = self.settings.get("wapr_reliability", {})
         if not isinstance(wapr_reliability, dict):
             raise ValueError("wapr_reliability must be a mapping")
@@ -207,7 +238,8 @@ class PoseBridge(Node):
             command = json.loads(message.data)
             if not isinstance(command, dict) or command.get("type") not in (
                     "capture", "segment", "preview", "infer", "batch_infer", "batch_select",
-                    "select_tool", "prepare", "jog",
+                    "select_tool", "continuous_start", "continuous_stop", "continuous_status",
+                    "prepare", "jog",
                     "auto_suction", "stop", "close", "heartbeat", "disconnect", "clients"):
                 raise ValueError("unknown command")
             if command["type"] == "clients":
@@ -216,9 +248,31 @@ class PoseBridge(Node):
             if command["type"] == "heartbeat":
                 # Accept heartbeats from pages opened before this bridge update.
                 return
+            if command["type"] == "continuous_status":
+                self.emit(command.get("client_id", ""), command.get("request_id", ""),
+                          self.continuous_snapshot())
+                return
+            if command["type"] == "continuous_stop":
+                try:
+                    self.stop_continuous(command)
+                except Exception as exc:
+                    self.emit(command.get("client_id", ""), command.get("request_id", ""),
+                              {"type": "pose6d_error", "message": str(exc)})
+                return
+            if command["type"] == "continuous_start":
+                try:
+                    worker, status = self.start_continuous(command)
+                    self.emit(command["client_id"], command.get("request_id", ""), status)
+                    worker.start()
+                except Exception as exc:
+                    self.emit(command.get("client_id", ""), command.get("request_id", ""),
+                              {"type": "pose6d_error", "message": str(exc)})
+                return
             if command["type"] in ("prepare", "jog", "auto_suction", "stop", "close", "heartbeat", "disconnect"):
                 if command["type"] == "disconnect":
                     self.mark_disconnected(command.get("client_id", ""))
+                elif command["type"] == "stop":
+                    self.request_continuous_stop(command.get("client_id", ""), immediate=True)
                 threading.Thread(target=self.run_motion_command, args=(command,), daemon=True).start()
                 return
             if command["type"] == "select_tool":
@@ -239,6 +293,282 @@ class PoseBridge(Node):
             threading.Thread(target=self.run_command, args=(command,), daemon=True).start()
         except Exception as exc:
             self.get_logger().warning(f"invalid pose6d command: {exc}")
+
+    def continuous_snapshot(self):
+        with self.continuous_lock:
+            return dict(self.continuous_last)
+
+    def start_continuous(self, command):
+        client = command.get("client_id", "")
+        if not isinstance(client, str) or not client:
+            raise ValueError("client identity is required")
+        object_id = command.get("object_id") or self.default_object_id
+        if object_id not in self.models:
+            raise ValueError("unknown 6D object selection")
+        model = self.models[object_id]
+        if model.get("annotation") is None or model.get("suction_enabled", True) is not True:
+            raise ValueError("continuous suction requires an enabled suction annotation for this model")
+        validate_config(self.motion_config, self.settings["suction"])
+        if not self.busy.acquire(blocking=False):
+            raise ValueError("pose6d bridge busy")
+        try:
+            with self.continuous_lock:
+                if self.continuous_run and self.continuous_run.get("state") in (
+                        "starting", "running", "stopping"):
+                    raise ValueError("continuous suction is already running")
+            with self.owner_lock:
+                if self.observation_owner not in (None, client):
+                    raise ValueError("the current pose review belongs to another client")
+                if client in self.disconnected_clients or (
+                        self.connected_clients is not None and client not in self.connected_clients):
+                    raise ValueError("browser client disconnected")
+            motion = self.motion.status()
+            if motion.get("session_id") or motion.get("lease_retained"):
+                raise ValueError("close the active suction motion session before starting continuous suction")
+            self.motion.invalidate_review(client)
+            run_id = uuid.uuid4().hex
+            run = {"run_id": run_id, "request_id": command.get("request_id", ""),
+                   "client_id": client, "object_id": object_id, "state": "running",
+                   "cycle": 0, "success_count": 0, "miss_count": 0, "empty_count": 0,
+                   "message": "持续吸取已启动", "target_instance_id": "", "worker": None,
+                   "failed_stage": "", "failed_cycle": 0, "error_type": "",
+                   "motion_cancel_reason": ""}
+            with self.continuous_lock:
+                self.continuous_stop.clear()
+                self.continuous_run = run
+                self.continuous_last = self._continuous_payload(run)
+            with self.owner_lock:
+                self.observation_owner = client
+                self.active_review_client = client
+            worker = threading.Thread(target=self.run_continuous, args=(run,), daemon=True,
+                                      name=f"pose6d-continuous-{run_id[:8]}")
+            run["worker"] = worker
+            return worker, self._continuous_payload(run)
+        except Exception:
+            self.busy.release()
+            raise
+
+    @staticmethod
+    def _continuous_payload(run):
+        return {"type": "pose6d_continuous_status", **{
+            key: run.get(key) for key in ("run_id", "state", "cycle", "success_count", "miss_count",
+                                          "empty_count", "message", "stage", "target_instance_id",
+                                          "cooled_count", "last_error", "error_type", "failed_stage",
+                                          "failed_cycle", "motion_cancel_reason") if key in run
+        }}
+
+    def _continuous_update(self, run, *, emit=True, **fields):
+        with self.continuous_lock:
+            if self.continuous_run is not run:
+                return
+            run.update(fields)
+            payload = PoseBridge._continuous_payload(run)
+            self.continuous_last = dict(payload)
+        if emit:
+            self.emit(run["client_id"], run["request_id"], payload)
+
+    def request_continuous_stop(self, client, *, immediate=False):
+        with self.continuous_lock:
+            run = self.continuous_run
+            if not run or run.get("state") not in ("starting", "running", "stopping"):
+                return False
+            if client and run["client_id"] != client:
+                raise ValueError("continuous suction belongs to another client")
+            self.continuous_stop.set()
+            run["state"] = "stopping"
+            run["message"] = ("正在中断当前运动" if immediate else "停止已请求：完成当前安全步骤后不再开始下一轮")
+            payload = self._continuous_payload(run)
+            self.continuous_last = dict(payload)
+        self.emit(run["client_id"], run["request_id"], payload)
+        return True
+
+    def stop_continuous(self, command):
+        run_id = command.get("run_id")
+        with self.continuous_lock:
+            run = self.continuous_run
+            if not run or run.get("run_id") != run_id:
+                raise ValueError("continuous suction run identity mismatch")
+        self.request_continuous_stop(command.get("client_id", ""))
+
+    def run_continuous(self, run):
+        client, request_id, object_id = run["client_id"], run["request_id"], run["object_id"]
+        cooldown = MissedTargetCooldown(
+            cycles=self.continuous_config["miss_cooldown_cycles"],
+            distance_m=self.continuous_config["miss_cooldown_distance_m"],
+        )
+        consecutive_service_failures = 0
+        fault = None
+        try:
+            while not self.continuous_stop.is_set():
+                cycle = run["cycle"] + 1
+                self._continuous_update(run, cycle=cycle, stage="capture", target_instance_id="",
+                                        cooled_count=0, last_error="", message=f"第 {cycle} 轮：采集新帧")
+                try:
+                    self.motion.invalidate_review(client)
+                    capture = self.capture(object_id)
+                    observation_id = capture["observation_id"]
+                    if capture.get("T_base_camera") is None:
+                        raise ValueError(f"capture-time hand-eye transform is unavailable: {capture.get('calibration')}")
+                    self.emit(client, request_id, {**capture, "run_id": run["run_id"], "cycle": cycle})
+                    self._continuous_update(run, stage="segment", message=f"第 {cycle} 轮：YOLO 检测和 SAM2 分割")
+                    instances = self.segment({"observation_id": observation_id, "request_id": request_id},
+                                             client, run_id=run["run_id"])
+                    self.emit(client, request_id, {**instances, "run_id": run["run_id"], "cycle": cycle})
+                    detection_rows = instances.get("detections", [])
+                    valid_instances = [item for item in detection_rows
+                                       if item.get("status") == "ok" and int(item.get("valid_depth_pixels", 0)) >= 4]
+                    run["cycle"] = cycle
+                    if not valid_instances:
+                        consecutive_service_failures = 0
+                        run["empty_count"] += 1
+                        self._continuous_update(run, stage="no_target",
+                                                message=f"第 {cycle} 轮：没有有效分割目标，等待后重新采集")
+                        self.continuous_stop.wait(self.continuous_config["empty_scene_wait_sec"])
+                        continue
+
+                    self._continuous_update(run, stage="wapr_batch",
+                                            message=f"第 {cycle} 轮：WAPR batch 解算 {len(valid_instances)} 个实例")
+                    batch = self.batch_infer({"observation_id": observation_id, "object_id": object_id}, client)
+                    self.emit(client, request_id, {**batch, "run_id": run["run_id"], "cycle": cycle})
+                    consecutive_service_failures = 0
+                except Exception as exc:
+                    consecutive_service_failures += 1
+                    self._continuous_update(
+                        run, stage="vision_retry", last_error=f"{type(exc).__name__}: {exc}",
+                        message=(f"视觉服务或采集失败 {consecutive_service_failures}/"
+                                 f"{self.continuous_config['maximum_consecutive_service_failures']}：{exc}"),
+                    )
+                    if consecutive_service_failures >= self.continuous_config["maximum_consecutive_service_failures"]:
+                        raise ValueError(f"连续视觉/采集失败达到上限：{type(exc).__name__}: {exc}") from exc
+                    self.continuous_stop.wait(self.continuous_config["service_retry_wait_sec"])
+                    continue
+
+                observation = self.store.get(observation_id)
+                eligible, cooled_count = cooldown.filter_batch(
+                    batch.get("results", []), observation.get("T_base_camera"), cycle)
+                run["cooled_count"] = cooled_count
+                if not eligible:
+                    run["empty_count"] += 1
+                    message = (f"第 {cycle} 轮：{cooled_count} 个可吸目标处于失败冷却期，等待重新采集"
+                               if cooled_count else f"第 {cycle} 轮：没有通过可靠性和吸取可用性筛选的 WAPR 位姿，等待重新采集")
+                    self._continuous_update(run, stage="no_candidate", message=message)
+                    self.continuous_stop.wait(self.continuous_config["empty_scene_wait_sec"])
+                    continue
+
+                selected = self.continuous_rng.choice(eligible)
+                instance_id = selected["instance_id"]
+                grasp_id = selected["suction_grasp_id"]
+                run["target_instance_id"] = instance_id
+                screening_note = (f"；screening={selected['screening_status']}（诊断信息）"
+                                  if selected.get("screening_status") != "pass_screening" else "")
+                self._continuous_update(run, stage="select_target",
+                                        message=(f"第 {cycle} 轮：随机选择 {instance_id} / 吸取位 {grasp_id}"
+                                                 f"{screening_note}"))
+                if self.continuous_stop.is_set():
+                    break
+                pose_result = self.select_batch_result(
+                    {"observation_id": observation_id, "instance_id": instance_id}, client)
+                self.emit(client, request_id, {**pose_result, "run_id": run["run_id"], "cycle": cycle})
+                self._continuous_update(run, stage="prepare", message=f"第 {cycle} 轮：移动到吸取准备位")
+
+                def feedback(event):
+                    self.emit(client, request_id, {**event, "run_id": run["run_id"], "cycle": cycle})
+
+                prepared = self.motion.prepare({
+                    "client_id": client, "observation_id": observation_id,
+                    "result_id": pose_result["result_id"], "grasp_id": grasp_id,
+                }, feedback, automatic=True)
+                session_id = prepared["session_id"]
+                self._continuous_update(run, stage="suction", message=f"第 {cycle} 轮：接近、吸取、提升并验证真空")
+                result = self.motion.auto_suction({"client_id": client, "session_id": session_id}, feedback)
+                if result.get("state") == "completed":
+                    run["success_count"] += 1
+                    self._continuous_update(run, stage="close_cycle", message=f"第 {cycle} 轮：已放置并回初始位，关闭运动会话")
+                elif result.get("state") == "missed":
+                    run["miss_count"] += 1
+                    cooldown.add(np.asarray(selected["T_base_object"], dtype=np.float64)[:3, 3], cycle)
+                    self._continuous_update(run, stage="close_cycle",
+                                            message=(f"第 {cycle} 轮：未吸住，已回初始位；该目标冷却 "
+                                                     f"{cooldown.cycles} 轮"))
+                else:
+                    raise ValueError(f"automatic suction ended in unexpected state: {result.get('state')}")
+                closed = self.motion.close_completed(client, session_id)
+                feedback(closed)
+                self._continuous_update(run, stage="cycle_complete",
+                                        message=f"第 {cycle} 轮完成；准备开始下一轮")
+                self.continuous_stop.wait(.2)
+        except Exception as exc:
+            failed_stage = run.get("stage", "")
+            failed_cycle = run.get("cycle", 0)
+            error_type = type(exc).__name__
+            fault = f"{error_type}: {exc}"
+            motion = self.motion.status()
+            cancel_reason = motion.get("cancel_reason")
+            if cancel_reason and cancel_reason not in fault:
+                fault = f"{fault}; motion cancel reason: {cancel_reason}"
+            traceback_text = "".join(
+                traceback.format_exception(type(exc), exc, exc.__traceback__)
+            ).rstrip()
+            self.get_logger().error(
+                f"continuous suction fault run={run['run_id']} "
+                f"cycle={failed_cycle} stage={failed_stage} "
+                f"target={run.get('target_instance_id', '')}:\n"
+                f"{traceback_text}"
+            )
+            self._continuous_update(
+                run,
+                state="fault",
+                stage="fault",
+                last_error=fault,
+                error_type=error_type,
+                failed_stage=failed_stage,
+                failed_cycle=failed_cycle,
+                motion_cancel_reason=cancel_reason or "",
+                message=(f"持续吸取已暂停（第 {failed_cycle} 轮 / "
+                         f"{failed_stage}）：{fault}"),
+            )
+            if motion.get("session_id") or motion.get("lease_retained"):
+                self.emit(client, request_id, {"type": "pose6d_error", "message": fault,
+                                               "motion": motion, "run_id": run["run_id"]})
+        finally:
+            if self.continuous_stop.is_set() and fault is None:
+                self._continuous_update(run, state="stopped", stage="stopped",
+                                        message="持续吸取已停止；当前运动周期已安全结束")
+            try:
+                motion = self.motion.status()
+                if motion.get("session_id") and motion.get("state") in ("completed", "missed"):
+                    self.motion.close_completed(client, motion["session_id"])
+                elif not motion.get("session_id"):
+                    self.motion.invalidate_review(client)
+            except Exception as exc:
+                if fault is None:
+                    error_type = type(exc).__name__
+                    fault = f"{error_type}: {exc}"
+                    traceback_text = "".join(
+                        traceback.format_exception(type(exc), exc, exc.__traceback__)
+                    ).rstrip()
+                    self.get_logger().error(
+                        f"continuous suction cleanup fault run={run['run_id']}:\n"
+                        f"{traceback_text}"
+                    )
+                    self._continuous_update(run, state="fault", stage="fault", last_error=fault,
+                                            error_type=error_type,
+                                            failed_stage=run.get("stage", "cleanup"),
+                                            failed_cycle=run.get("cycle", 0),
+                                            message=f"持续吸取清理失败：{fault}")
+            with self.owner_lock:
+                disconnected = client in self.disconnected_clients or (
+                    self.connected_clients is not None and client not in self.connected_clients)
+                if self.active_review_client == client:
+                    self.active_review_client = None
+                if disconnected and self.observation_owner == client:
+                    self.observation_owner = None
+                elif self.observation_owner is None:
+                    self.observation_owner = client
+            if disconnected:
+                self.motion.detach(client)
+                self.store.clear()
+            self.busy.release()
 
     def run_command(self, command):
         client, request_id = command.get("client_id", ""), command.get("request_id", "")
@@ -333,9 +663,28 @@ class PoseBridge(Node):
     def motion_watchdog_loop(self):
         while rclpy.ok() and not self.motion_stop.is_set():
             try:
-                self.motion.tick()
+                error = self.motion.tick()
+                if error is not None:
+                    traceback_text = "".join(
+                        traceback.format_exception(
+                            type(error), error, error.__traceback__
+                        )
+                    ).rstrip()
+                    self.get_logger().error(
+                        "pose6d motion watchdog cancelled the session "
+                        "after an exception:\n"
+                        f"{traceback_text}"
+                    )
             except Exception as exc:
-                self.get_logger().error(f"pose6d motion watchdog: {exc}")
+                traceback_text = "".join(
+                    traceback.format_exception(
+                        type(exc), exc, exc.__traceback__
+                    )
+                ).rstrip()
+                self.get_logger().error(
+                    "pose6d motion watchdog failed while handling a session:\n"
+                    f"{traceback_text}"
+                )
             self.motion_stop.wait(.1)
 
     def run_motion_command(self, command):
@@ -375,6 +724,15 @@ class PoseBridge(Node):
             self.emit(client, request_id, payload)
 
     def mark_disconnected(self, client):
+        with self.continuous_lock:
+            run = self.continuous_run
+            continuous_owner = bool(run and run.get("client_id") == client
+                                    and run.get("state") in ("starting", "running", "stopping"))
+        if continuous_owner:
+            with self.owner_lock:
+                self.disconnected_clients.add(client)
+            self.request_continuous_stop(client)
+            return
         clear_observation = False
         with self.owner_lock:
             if self.active_review_client == client:
@@ -542,7 +900,7 @@ class PoseBridge(Node):
         except (OSError, TypeError, ValueError) as exc:
             self.get_logger().warning(f"could not append pose6d vision timing log: {exc}")
 
-    def segment(self, command, client):
+    def segment(self, command, client, run_id=None):
         oid = command.get("observation_id")
         obs = self.store.get(oid)
         height, width = obs["rgb"].shape[:2]
@@ -572,6 +930,7 @@ class PoseBridge(Node):
             self.emit(client, command.get("request_id", ""), {
                 "type": "pose6d_vision_progress", "observation_id": oid,
                 "stage": "yolo", "status": "running", "message": "YOLO 正在检测",
+                **({"run_id": run_id} if run_id else {}),
             })
             yolo_request = {
                 "type": "detect", "version": 1, "request_id": hashlib.sha256(os.urandom(32)).hexdigest(),
@@ -606,6 +965,7 @@ class PoseBridge(Node):
                 "stage": "sam2", "status": "running", "detection_count": len(rows),
                 "yolo_inference_ms": record["yolo_inference_ms"],
                 "message": f"YOLO 已完成，{len(rows)} 个目标；SAM2 正在分割",
+                **({"run_id": run_id} if run_id else {}),
             })
 
             sam_request = {
@@ -1029,12 +1389,19 @@ class PoseBridge(Node):
                 checks = (self._review_grasps(obs, np.asarray(item["pose_camera_object"]), annotation)
                           if annotation is not None and suction_enabled else [])
                 ready = next((grasp for grasp in checks if self._has_reviewable_suction(grasp)), None)
-                entry["suction_ready"] = self.motion_config.get("enabled") is True and ready is not None
-                entry["suction_ready"] = entry["suction_ready"] and pose_reliable
-                if entry["suction_ready"]:
+                entry["suction_candidate_ready"] = self.motion_config.get("enabled") is True and ready is not None
+                entry["suction_ready"] = entry["suction_candidate_ready"] and pose_reliable
+                if ready is not None:
                     entry["suction_grasp_id"] = ready["grasp_id"]
+                if entry["suction_candidate_ready"] and not pose_reliable:
+                    entry["suction_block_reason"] = "WAPR pose reliability 未达到阈值"
+                elif not entry["suction_candidate_ready"]:
+                    entry["suction_block_reason"] = "没有通过 IK、工作区和吸取通道检查的候选"
+                if entry["screening_status"] != "pass_screening":
+                    entry["screening_note"] = "screening 仅供诊断，不阻断持续吸取"
             else:
                 entry["reason"] = item.get("reason", "unknown")
+                entry["suction_candidate_ready"] = False
                 entry["suction_ready"] = False
             results_out.append(entry)
         result["results"] = results_out

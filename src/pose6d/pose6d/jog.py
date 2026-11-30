@@ -128,6 +128,11 @@ class JogSession:
         self._check_target_pose(actual_tcp, self.home_target, "initial posture")
         self.state = "at_home"
 
+    def finish_missed_pick(self):
+        if self.state != "at_home":
+            raise ValueError("a missed pick can only finish after confirmed arrival at the initial posture")
+        self.state = "missed"
+
     def begin_place(self, actual_tcp, target_pose):
         if self.state != "at_home":
             raise ValueError("placement requires confirmed arrival at the initial posture")

@@ -28,6 +28,16 @@ algorithms:
     label: WAPR
 wapr_reliability:
   minimum_within_group: 10.0 # Batch pose below this score is low-confidence; all suction modes inherit that status.
+
+# The continuous runner randomly chooses among safe WAPR batch candidates.
+# A confirmed miss cools the same BASE-frame object position for a few fresh
+# observations so another nearby item can be attempted first.
+continuous_suction:
+  miss_cooldown_cycles: 3
+  miss_cooldown_distance_m: 0.04
+  empty_scene_wait_sec: 0.75
+  service_retry_wait_sec: 1.5
+  maximum_consecutive_service_failures: 3
 models:
   eu_plug:
     label: 欧规插头

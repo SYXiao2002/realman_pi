@@ -99,6 +99,7 @@ class MotionController:
         self.lock = threading.RLock()
         self.inflight = threading.Lock()
         self.cancel = threading.Event()
+        self.cancel_reason = ""
         self.review = None
         self.session = None
         self.renew_at = 0
@@ -188,9 +189,10 @@ class MotionController:
                     "lease_retained": bool(session and session.get("token")) or bool(
                         getattr(self.port, "lease_uncertain", lambda: False)()),
                     "tool_power": session.get("tool_power") if session else None,
+                    "cancel_reason": self.cancel_reason,
                     "message": self.reason}
 
-    def prepare(self, command, feedback):
+    def prepare(self, command, feedback, *, automatic=False):
         if not self.inflight.acquire(False):
             raise ValueError("motion busy; commands are not queued")
         created_id = None
@@ -203,14 +205,19 @@ class MotionController:
                     raise ValueError(reason)
                 owner, obs, grasps, result_id, frozen_context = self.review
                 if (command["client_id"] != owner or command["observation_id"] != obs["observation_id"]
-                        or command["result_id"] != result_id or command.get("review_confirmed") is not True):
-                    raise ValueError("current observation, result and explicit scene/pose review are required")
+                        or command["result_id"] != result_id):
+                    raise ValueError("current observation and result are required")
                 screening = obs["result"].get("screening", {})
-                if screening.get("status") != "pass_screening" and command.get("warning_confirmed") is not True:
-                    raise ValueError("pose screening warning requires explicit review confirmation")
+                if not automatic:
+                    if command.get("review_confirmed") is not True:
+                        raise ValueError("explicit scene/pose review is required")
+                    if screening.get("status") != "pass_screening" and command.get("warning_confirmed") is not True:
+                        raise ValueError("pose screening warning requires explicit review confirmation")
                 grasp = next((g for g in grasps if g["grasp_id"] == command["grasp_id"]), None)
                 if grasp is None or grasp.get("status") == "deprecated":
                     raise ValueError("unknown suction grasp")
+                if automatic and grasp.get("pose_reliable") is False:
+                    raise ValueError("automatic suction requires a reliable WAPR pose")
                 ik_reason = _known_ik_failure(grasp.get("pregrasp_ik"))
                 if ik_reason:
                     raise ValueError(f"preparation target has no executable IK solution: {ik_reason}")
@@ -224,6 +231,7 @@ class MotionController:
                                  contact_offset_m=c.get("contact_offset_m", 0.0),
                                  lift_position_tolerance_m=c.get("lift_position_tolerance_m"))
                 self.cancel.clear()
+                self.cancel_reason = ""
                 self.session = {"id": uuid.uuid4().hex, "owner": owner, "jog": jog, "token": "",
                                 "observation": obs, "grasp_id": grasp["grasp_id"],
                                 "grasp": grasp,
@@ -238,10 +246,10 @@ class MotionController:
             actual = self.port.current()
             self._execute(actual, jog.prepare(), feedback, command="movej_p",
                           velocity_percent=self.config["prepare_velocity_percent"])
-        except Exception:
+        except Exception as exc:
             # A rejected/stale command must never invalidate another session.
             if created_id is not None:
-                self._fail(created_id)
+                self._fail(created_id, exc)
             raise
         finally:
             self.inflight.release()
@@ -275,9 +283,9 @@ class MotionController:
             actual = self.port.current()
             target = session["jog"].jog(step_m, actual)
             self._execute(actual, target, feedback, velocity_percent=self.config["velocity_percent"])
-        except Exception:
+        except Exception as exc:
             if uncertain and session_id is not None:
-                self._fail(session_id)
+                self._fail(session_id, exc)
             raise
         finally:
             self.inflight.release()
@@ -373,17 +381,50 @@ class MotionController:
                                        velocity_percent=self.config["return_velocity_percent"],
                                        check_path=False, finish=False)
                 jog.finish_return_after_place(actual)
+            else:
+                configured_home = self.config.get("home_joint_degrees")
+                home_joints = (self.port.initial_joints() if configured_home is None else
+                               np.asarray(configured_home, dtype=float).copy())
+                home_pose = self.port.forward_kinematics(home_joints)
+                jog.begin_return_home(home_pose)
+                self.reason = "未吸到物体且吸盘已关闭，正在 MOVEJ 回到初始姿态"
+                feedback(self.status())
+                actual = self._execute(actual, home_joints, feedback, command="movej",
+                                       velocity_percent=self.config["return_velocity_percent"],
+                                       check_path=False, finish=False)
+                jog.finish_return_home(actual)
+                jog.finish_missed_pick()
             self.reason = ("自动运动完成；物体已放置、吸盘已关闭（0 V），已回到初始姿态" if holding else
-                           "自动运动完成；未吸到物体，提升位吸盘已关闭（0 V）")
+                           "自动运动完成；未吸到物体，吸盘已关闭（0 V），已回到初始姿态")
             feedback(self.status())
-        except Exception:
+        except Exception as exc:
             if uncertain and session_id is not None:
-                self._fail(session_id)
+                self._fail(session_id, exc)
             raise
         finally:
             self.inflight.release()
             if session_id is not None and self._is_blocked(session_id):
                 self._release_if_drained(session_id)
+        return self.status()
+
+    def close_completed(self, owner, session_id):
+        """Release a finished automatic cycle without interrupting the robot."""
+        with self.lock:
+            session = self._owned(owner, session_id)
+            if session["jog"].state not in ("completed", "missed"):
+                raise ValueError("only a completed automatic suction cycle can be closed safely")
+            if self.inflight.locked():
+                raise ValueError("motion busy; cannot close the session yet")
+            session_id = session["id"]
+        if not self._release_if_drained(session_id):
+            raise ValueError("motion lease release is not confirmed")
+        with self.lock:
+            if self.session is None or self.session["id"] != session_id:
+                raise ValueError("motion session changed while closing")
+            self.session = None
+            self.review = None
+            self.interrupted_session = None
+            self.reason = "automatic cycle closed; ready for a fresh observation"
         return self.status()
 
     def _auto_tool_power(self, session_id, enabled, feedback):
@@ -408,7 +449,10 @@ class MotionController:
 
     def _guard(self):
         if self.cancel.is_set():
-            raise ValueError("session stopped; infer again")
+            with self.lock:
+                cancel_reason = self.cancel_reason
+            suffix = f": {cancel_reason}" if cancel_reason else ""
+            raise ValueError(f"session stopped; infer again{suffix}")
         session = self.session
         context = self.port.context()
         if session and context != session.get("context"):
@@ -442,13 +486,23 @@ class MotionController:
             return bool(self.session and self.session["id"] == session_id
                         and self.session["jog"].state == "blocked")
 
-    def _fail(self, session_id):
+    @staticmethod
+    def _exception_detail(exc):
+        return f"{type(exc).__name__}: {exc}"
+
+    def _fail(self, session_id, exc=None):
         with self.lock:
             if self.session is None or self.session["id"] != session_id:
                 return
+            if not self.cancel_reason and exc is not None:
+                self.cancel_reason = (
+                    f"motion operation failed: {self._exception_detail(exc)}"
+                )
             self.session["jog"].invalidate()
             self.review = None
-            self.reason = "motion session blocked; stop/close and infer again"
+            self.reason = self.cancel_reason or (
+                "motion session blocked; stop/close and infer again"
+            )
         self.cancel.set()
 
     def _release_if_drained(self, session_id):
@@ -496,7 +550,7 @@ class MotionController:
             return True
         return False
 
-    def stop(self, owner, session_id=None):
+    def stop(self, owner, session_id=None, *, reason=None):
         with self.lock:
             if self.session is None:
                 if self.review and self.review[0] == owner:
@@ -504,6 +558,8 @@ class MotionController:
                 return self.status()
             if self.session["owner"] != owner or (session_id and session_id != self.session["id"]):
                 raise ValueError("motion session belongs to another client")
+            if not self.cancel_reason:
+                self.cancel_reason = reason or "stop command received"
             self.cancel.set()
             self.session["jog"].invalidate()
             self.review = None
@@ -532,18 +588,34 @@ class MotionController:
 
     def tick(self):
         """Run on a worker thread, independently of the ROS executor."""
+        if self.cancel.is_set():
+            return None
         if self._close_detached():
-            return
+            return None
         with self.lock:
             session = self.session
             if session is None:
-                return
+                return None
         try:
             self._guard()
             if session["token"] and self.clock() - self.renew_at >= self.config["lease_ttl_sec"] / 3:
                 self.port.renew(session["token"], self.config["lease_ttl_sec"])
                 self.renew_at = self.clock()
         except Exception as exc:
-            self.reason = str(exc)
-            self.stop(session["owner"], session["id"])
+            detail = "watchdog validation failed: " + self._exception_detail(exc)
+            with self.lock:
+                if not self.cancel_reason:
+                    self.cancel_reason = detail
+                self.reason = self.cancel_reason
+            try:
+                self.stop(session["owner"], session["id"], reason=detail)
+            except Exception as stop_exc:
+                # Preserve both the trigger and any failure to interrupt/release.
+                with self.lock:
+                    self.reason = (
+                        f"{self.cancel_reason}; stopping motion failed: "
+                        f"{self._exception_detail(stop_exc)}"
+                    )
+            return exc
+        return None
 

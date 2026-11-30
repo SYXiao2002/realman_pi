@@ -153,11 +153,12 @@ class ObservationStore:
             obs = self._current(observation_id)
             instances = []
             for iid, item in obs.get("instances", {}).items():
-                if item.get("status") != "ok" or item.get("mask") is None:
+                if (item.get("status") != "ok" or item.get("mask") is None
+                        or item.get("valid_depth_pixels", 0) < 4):
                     continue
                 instances.append({"instance_id": iid, "mask": item["mask"]})
-            if len(instances) < 2:
-                raise ValueError("batch inference requires at least 2 segmented instances")
+            if not instances:
+                raise ValueError("batch inference requires at least 1 segmented instance")
             self._generation += 1
             obs["mask"] = None
             obs["selected_instance_id"] = None

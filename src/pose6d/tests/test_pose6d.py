@@ -278,6 +278,70 @@ def test_batch_result_can_be_selected_as_the_current_pose_review():
     assert obs["result"] == pose_result
 
 
+def test_wapr_batch_request_accepts_one_valid_segmented_instance():
+    store = ObservationStore()
+    oid = store.freeze(rgb=np.zeros((8, 8, 3), dtype=np.uint8),
+                       depth_m=np.ones((8, 8), dtype=np.float32), K=np.eye(3),
+                       timestamp_ns=1, camera_frame="camera")
+    mask = np.zeros((8, 8), dtype=np.uint8)
+    mask[1:4, 2:5] = 1
+    store.set_instances(oid, {f"{oid}:0": {"status": "ok", "mask": mask}}, {})
+
+    _generation, request = store.batch_request(oid, object_id="eu_plug", model_sha256="mesh")
+
+    assert len(request["instances"]) == 1
+    assert request["instances"][0]["instance_id"] == f"{oid}:0"
+
+
+def test_wapr_batch_omits_segment_masks_with_insufficient_valid_depth():
+    store = ObservationStore()
+    depth = np.ones((8, 8), dtype=np.float32)
+    oid = store.freeze(rgb=np.zeros((8, 8, 3), dtype=np.uint8), depth_m=depth, K=np.eye(3),
+                       timestamp_ns=1, camera_frame="camera")
+    good = np.zeros((8, 8), dtype=np.uint8); good[1:3, 1:3] = 1
+    weak = np.zeros((8, 8), dtype=np.uint8); weak[5, 5] = 1
+    store.set_instances(oid, {
+        f"{oid}:good": {"status": "ok", "mask": good},
+        f"{oid}:weak": {"status": "ok", "mask": weak},
+    }, {})
+
+    _generation, request = store.batch_request(oid, object_id="eu_plug", model_sha256="mesh")
+
+    assert [item["instance_id"] for item in request["instances"]] == [f"{oid}:good"]
+
+
+def test_missed_target_cooldown_tracks_base_position_for_configured_cycles():
+    from pose6d.continuous import MissedTargetCooldown
+
+    cooldown = MissedTargetCooldown(cycles=3, distance_m=.04)
+    cooldown.add([.1, .2, .3], cycle=4)
+
+    assert cooldown.contains([.11, .2, .3], cycle=5)
+    assert cooldown.contains([.1, .2, .3], cycle=7)
+    assert not cooldown.contains([.1, .2, .3], cycle=8)
+    assert not cooldown.contains([.2, .2, .3], cycle=5)
+
+
+def test_batch_candidate_filter_treats_screening_as_diagnostic_and_skips_cooldown_positions():
+    from pose6d.continuous import MissedTargetCooldown
+
+    cooldown = MissedTargetCooldown(cycles=2, distance_m=.03)
+    cooldown.add([.1, 0, .2], cycle=1)
+    pose = lambda x: [[1, 0, 0, x], [0, 1, 0, 0], [0, 0, 1, .2], [0, 0, 0, 1]]
+    row = lambda iid, x, screen="pass_screening": {
+        "instance_id": iid, "status": "ok", "pose_reliable": True, "suction_ready": True,
+        "screening_status": screen, "suction_grasp_id": "top", "T_camera_object": pose(x),
+    }
+
+    eligible, cooled = cooldown.filter_batch([row("missed", .11), row("other", .3),
+                                               row("warning", .4, "insufficient_evidence")],
+                                              np.eye(4), cycle=2)
+
+    assert [item["instance_id"] for item in eligible] == ["other", "warning"]
+    assert eligible[1]["screening_status"] == "insufficient_evidence"
+    assert cooled == 1
+
+
 def test_wapr_request_preserves_selected_instance_and_rejects_wrong_backend_result():
     store = ObservationStore()
     oid = store.freeze(rgb=np.zeros((4, 4, 3), np.uint8), depth_m=np.ones((4, 4), np.float32),
@@ -530,7 +594,7 @@ def test_automatic_suction_uses_configured_points_speeds_and_returns_after_relea
         controller.jog({"client_id": "client", "session_id": prepared["session_id"], "step_mm": -1}, feedback)
 
 
-def test_automatic_suction_without_object_turns_vacuum_off_at_lift_position():
+def test_automatic_suction_without_object_turns_off_and_returns_to_initial_posture():
     controller, port, _obs, _config = motion_setup(holding=False)
     feedback = lambda _event: None
     prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
@@ -538,10 +602,36 @@ def test_automatic_suction_without_object_turns_vacuum_off_at_lift_position():
 
     complete = controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]}, feedback)
 
-    assert complete["state"] == "lifted" and complete["tool_power"]["voltage_v"] == 0
-    assert port.commands == ["movej_p", "movel", "movel", "movel"]
-    assert port.operations[-2:] == [("vacuum", False), ("power", False)]
+    assert complete["state"] == "missed" and complete["tool_power"]["voltage_v"] == 0
+    assert port.commands == ["movej_p", "movel", "movel", "movel", "movej"]
+    assert port.operations[-3:] == [("power", False), ("initial_joints", None), ("movej", 13)]
+    assert ("power", False) in port.operations
     assert len(port.targets) == 4
+    np.testing.assert_allclose(port.pose, port.home_pose, atol=1e-9)
+
+
+def test_automatic_prepare_treats_wapr_screening_as_diagnostic():
+    controller, port, _obs, _config = motion_setup()
+    controller.review[1]["result"]["screening"] = {"status": "insufficient_evidence"}
+
+    ready = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
+                                "grasp_id": "g1"}, lambda _event: None, automatic=True)
+
+    assert ready["state"] == "ready"
+    assert port.commands == ["movej_p"]
+
+
+def test_completed_automatic_cycle_closes_without_interrupting_robot():
+    controller, port, _obs, _config = motion_setup(holding=False)
+    prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
+                                   "grasp_id": "g1", "review_confirmed": True}, lambda _event: None)
+    missed = controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]},
+                                     lambda _event: None)
+
+    closed = controller.close_completed("client", missed["session_id"])
+
+    assert closed["session_id"] == "" and closed["lease_retained"] is False
+    assert port.interrupted == 0 and port.released == ["token"]
 
 
 @pytest.mark.parametrize("failure", ["action", "position", "orientation", "stop"])
@@ -770,9 +860,31 @@ def test_motion_action_failure_blocks_and_retains_unknown_lease_until_stop():
                             "grasp_id": "g1", "review_confirmed": True}, lambda _event: None)
     status = controller.status()
     assert status["state"] == "blocked" and status["lease_retained"] is True
+    assert status["cancel_reason"] == "motion operation failed: RuntimeError: result lost"
     assert port.released == []
     closed = controller.stop("client", status["session_id"])
     assert closed["session_id"] == "" and closed["lease_retained"] is False
+    assert port.interrupted == 1
+
+
+def test_motion_watchdog_preserves_validation_exception_as_cancel_reason():
+    controller, port, _obs, _config = motion_setup()
+    prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
+                                   "grasp_id": "g1", "review_confirmed": True}, lambda _event: None)
+
+    def fail_validation(_token):
+        raise TimeoutError("ROS service /r/task_control (STATUS) timed out after 8s")
+
+    port.validate = fail_validation
+    error = controller.tick()
+
+    assert isinstance(error, TimeoutError)
+    assert str(error) == "ROS service /r/task_control (STATUS) timed out after 8s"
+    assert controller.cancel.is_set()
+    assert controller.status()["cancel_reason"] == (
+        "watchdog validation failed: TimeoutError: ROS service /r/task_control (STATUS) timed out after 8s")
+    with pytest.raises(ValueError, match="session stopped; infer again: watchdog validation failed: TimeoutError"):
+        controller._guard()
     assert port.interrupted == 1
 
 

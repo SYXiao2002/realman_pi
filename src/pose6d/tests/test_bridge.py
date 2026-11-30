@@ -16,7 +16,7 @@ pytest.importorskip("realman_msgs")
 
 from pose6d.observation import ObservationStore
 from pose6d.motion import MotionController
-from pose6d_bridge.node import PoseBridge, WEB_EVENT_LIMIT
+from pose6d_bridge.node import PoseBridge, WEB_EVENT_LIMIT, validate_continuous_config
 from grasp_protocol.wire import packb, unpackb
 from sensor_msgs.msg import CameraInfo, Image, JointState
 from geometry_msgs.msg import TransformStamped
@@ -283,6 +283,7 @@ def test_batch_infer_returns_score_components_and_automatic_suction_readiness(tm
         mask[index * 3:index * 3 + 2, :2] = 1
         masks[f"{oid}:{index}"] = {"status": "ok", "mask": mask}
     store.set_instances(oid, masks, {})
+    screening_status = {"value": "pass_screening"}
 
     class BackendSocket:
         request = None
@@ -308,7 +309,7 @@ def test_batch_infer_returns_score_components_and_automatic_suction_readiness(tm
                               "request_id": f"request-{index}", "pose_camera_object": item_pose.tolist(),
                               "score": .4 + index * .1, "within_group": 10.0 if index == 0 else 9.9,
                               "between_group": 12. + index,
-                              "screening": {"status": "pass_screening", "metrics": {}}})
+                              "screening": {"status": screening_status["value"], "metrics": {}}})
             return packb({"type": "batch_result", "request_id": self.request["request_id"],
                           "observation_id": oid, "algorithm": "wapr", "score_type": "wapr_score_6d",
                           "results": items,
@@ -338,10 +339,18 @@ def test_batch_infer_returns_score_components_and_automatic_suction_readiness(tm
     assert first["within_group"] == pytest.approx(10.0)
     assert first["between_group"] == pytest.approx(12.)
     assert first["pose_reliable"] is True and first["reliability_threshold"] == 10.0
+    assert first["suction_candidate_ready"] is True
     assert first["suction_ready"] is True and first["suction_grasp_id"] == "top"
     assert second["within_group"] == pytest.approx(9.9)
     assert second["pose_reliable"] is False
     assert second["suction_ready"] is False
+
+    screening_status["value"] = "insufficient_evidence"
+    warning_result = PoseBridge.batch_infer(bridge, {"observation_id": oid, "object_id": "eu_plug"})
+    warning_first = warning_result["results"][0]
+    assert warning_first["suction_candidate_ready"] is True
+    assert warning_first["suction_ready"] is True
+    assert warning_first["screening_note"] == "screening 仅供诊断，不阻断持续吸取"
 
     _obs, low_item, low_pose = store.select_batch_result(oid, f"{oid}:1")
     assert low_item["pose_reliable"] is False
@@ -455,12 +464,109 @@ def test_other_client_cannot_infer_another_clients_observation():
     assert not busy.locked()
 
 
+def test_continuous_runner_treats_empty_scene_as_a_cycle_and_honors_stop():
+    stopped = threading.Event()
+    continuous_stop = threading.Event()
+    emitted = []
+    run = {"run_id": "run", "request_id": "request", "client_id": "client", "object_id": "eu_plug",
+           "state": "running", "cycle": 0, "success_count": 0, "miss_count": 0, "empty_count": 0,
+           "message": "", "stage": "", "target_instance_id": ""}
+    motion = SimpleNamespace(invalidate_review=lambda _client: None,
+                             status=lambda: {"session_id": "", "lease_retained": False})
+    busy = threading.Lock()
+    busy.acquire()
+    bridge = SimpleNamespace(
+        continuous_config={"miss_cooldown_cycles": 3, "miss_cooldown_distance_m": .04,
+                           "empty_scene_wait_sec": .01, "service_retry_wait_sec": .01,
+                           "maximum_consecutive_service_failures": 3},
+        continuous_lock=threading.RLock(), continuous_stop=continuous_stop,
+        continuous_run=run, continuous_last={}, continuous_rng=None,
+        observation_owner="client", active_review_client="client", owner_lock=threading.Lock(),
+        disconnected_clients=set(), connected_clients={"client"}, motion=motion, busy=busy,
+        store=SimpleNamespace(clear=lambda: None), events=emitted,
+        default_object_id="eu_plug", models={"eu_plug": {}}, settings={}, motion_config={},
+        capture=lambda _object_id: {"type": "pose6d_capture", "observation_id": "obs",
+                                    "T_base_camera": np.eye(4)},
+        segment=lambda *_args, **_kwargs: (stopped.set() or continuous_stop.set() or {
+            "type": "pose6d_instances", "observation_id": "obs", "detections": [], "status": "ok"}),
+        emit=lambda client, request, event: emitted.append((client, request, event)),
+    )
+    bridge._continuous_update = lambda run, **fields: PoseBridge._continuous_update(bridge, run, **fields)
+
+    PoseBridge.run_continuous(bridge, run)
+
+    statuses = [event[2] for event in emitted if event[2].get("type") == "pose6d_continuous_status"]
+    assert run["state"] == "stopped" and run["empty_count"] == 1
+    assert any(event.get("stage") == "no_target" for event in statuses)
+    assert not busy.locked()
+
+
+def test_continuous_fault_status_keeps_watchdog_cause_and_failed_stage():
+    from types import SimpleNamespace
+
+    emitted, logs = [], []
+    run = {"run_id": "run", "request_id": "request", "client_id": "client", "object_id": "eu_plug",
+           "state": "running", "cycle": 0, "success_count": 0, "miss_count": 0, "empty_count": 0,
+           "message": "", "stage": "", "target_instance_id": ""}
+    motion = SimpleNamespace(
+        invalidate_review=lambda _client: None,
+        prepare=lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("session stopped; infer again")),
+        status=lambda: {"session_id": "session", "state": "blocked", "lease_retained": True,
+                        "cancel_reason": "watchdog validation failed: TimeoutError: STATUS unavailable"},
+    )
+    busy = threading.Lock()
+    busy.acquire()
+    bridge = SimpleNamespace(
+        continuous_config={"miss_cooldown_cycles": 3, "miss_cooldown_distance_m": .04,
+                           "empty_scene_wait_sec": .01, "service_retry_wait_sec": .01,
+                           "maximum_consecutive_service_failures": 3},
+        continuous_lock=threading.RLock(), continuous_stop=threading.Event(),
+        continuous_run=run, continuous_last={}, continuous_rng=SimpleNamespace(choice=lambda rows: rows[0]),
+        observation_owner="client", active_review_client="client", owner_lock=threading.Lock(),
+        disconnected_clients=set(), connected_clients={"client"}, motion=motion, busy=busy,
+        store=SimpleNamespace(get=lambda _oid: {"T_base_camera": np.eye(4)}, clear=lambda: None),
+        capture=lambda _object_id: {"type": "pose6d_capture", "observation_id": "obs",
+                                    "T_base_camera": np.eye(4)},
+        segment=lambda *_args, **_kwargs: {"type": "pose6d_instances", "observation_id": "obs",
+                                           "detections": [{"status": "ok", "valid_depth_pixels": 4}]},
+        batch_infer=lambda *_args: {"type": "pose6d_batch_result", "results": [{
+            "status": "ok", "pose_reliable": True, "suction_ready": True,
+            "suction_grasp_id": "g1", "instance_id": "instance", "screening_status": "pass_screening",
+            "T_camera_object": np.eye(4).tolist(),
+        }]},
+        select_batch_result=lambda *_args: {"type": "pose6d_result", "result_id": "result"},
+        emit=lambda client, request, event: emitted.append((client, request, event)),
+        get_logger=lambda: SimpleNamespace(error=logs.append),
+    )
+    bridge._continuous_update = lambda run, **fields: PoseBridge._continuous_update(bridge, run, **fields)
+
+    PoseBridge.run_continuous(bridge, run)
+
+    assert run["state"] == "fault"
+    assert run["error_type"] == "ValueError"
+    assert run["failed_stage"] == "prepare" and run["failed_cycle"] == 1
+    assert "session stopped; infer again" in run["last_error"]
+    assert "watchdog validation failed: TimeoutError: STATUS unavailable" in run["last_error"]
+    assert run["motion_cancel_reason"] == "watchdog validation failed: TimeoutError: STATUS unavailable"
+    assert any("continuous suction fault" in message and "prepare" in message for message in logs)
+    assert not busy.locked()
+
+
+def test_continuous_config_validates_cooldown_and_retry_limits():
+    assert validate_continuous_config({})["miss_cooldown_cycles"] == 3
+    with pytest.raises(ValueError, match="miss_cooldown_cycles"):
+        validate_continuous_config({"miss_cooldown_cycles": 0})
+    with pytest.raises(ValueError, match="distance"):
+        validate_continuous_config({"miss_cooldown_distance_m": float("nan")})
+
+
 def review_bridge(owner="old"):
     motion = MotionController(SimpleNamespace(lease_uncertain=lambda: False), {"enabled": False}, {})
     motion.load(owner, {}, [], "result")
     store = ObservationStore()
     bridge = SimpleNamespace(observation_owner=owner, owner_lock=threading.Lock(), disconnected_clients=set(),
         connected_clients=None, active_review_client=None, busy=threading.Lock(), motion=motion, store=store, events=[],
+        continuous_lock=threading.RLock(), continuous_run=None,
         stopped=threading.Event(), get_logger=lambda: SimpleNamespace(warning=lambda _: None),
         capture=lambda _object_id=None: {"type": "pose6d_capture", "observation_id": "new"})
     bridge.emit = lambda client, request, event: bridge.events.append((client, request, event))
