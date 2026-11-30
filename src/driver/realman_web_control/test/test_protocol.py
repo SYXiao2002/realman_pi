@@ -39,6 +39,21 @@ def test_pose6d_batch_select_accepts_only_an_observation_and_instance():
         parse_message(json.dumps({**message, "object_id": "eu_plug"}))
 
 
+def test_pose6d_continuous_commands_have_strict_fields():
+    start = {"type": "pose6d_continuous_start", "request_id": "run-1", "object_id": "eu_plug"}
+    assert parse_message(json.dumps(start)) == start
+    assert parse_message('{"type":"pose6d_continuous_start","request_id":"run-2"}') == {
+        "type": "pose6d_continuous_start", "request_id": "run-2", "object_id": "",
+    }
+    stop = {"type": "pose6d_continuous_stop", "request_id": "stop-1", "run_id": "run-id"}
+    assert parse_message(json.dumps(stop)) == stop
+    assert parse_message('{"type":"pose6d_continuous_status","request_id":"status-1"}') == {
+        "type": "pose6d_continuous_status", "request_id": "status-1",
+    }
+    with pytest.raises(ProtocolError):
+        parse_message(json.dumps({**start, "max_attempts": 3}))
+
+
 def test_select_input_mode_is_global_and_validates_syntax_only():
     assert parse_message(
         '{"type":"select_input_mode","request_id":"mode-1","mode_id":"policy"}'

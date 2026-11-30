@@ -537,6 +537,15 @@ def _parse_pose6d(message: dict[str, Any]) -> dict[str, Any]:
         if "object_id" in message:
             allowed.add("object_id")
         result["object_id"] = _string(message.get("object_id", ""), "object_id", maximum=128, allow_empty=True)
+    elif kind == "pose6d_continuous_start":
+        if "object_id" in message:
+            allowed.add("object_id")
+        result["object_id"] = _string(message.get("object_id", ""), "object_id", maximum=128, allow_empty=True)
+    elif kind == "pose6d_continuous_stop":
+        allowed.add("run_id")
+        result["run_id"] = _string(message.get("run_id"), "run_id", maximum=128)
+    elif kind == "pose6d_continuous_status":
+        pass
     elif kind in ("pose6d_segment", "pose6d_preview", "pose6d_infer", "pose6d_batch_infer",
                   "pose6d_batch_select"):
         allowed |= {"observation_id"}
@@ -616,6 +625,9 @@ _ARMLESS_PARSERS = {
     "tool_power_set": _parse_tool_power,
     "plan_grasp": _parse_plan_grasp,
     "pose6d_capture": _parse_pose6d,
+    "pose6d_continuous_start": _parse_pose6d,
+    "pose6d_continuous_stop": _parse_pose6d,
+    "pose6d_continuous_status": _parse_pose6d,
     "pose6d_segment": _parse_pose6d,
     "pose6d_preview": _parse_pose6d,
     "pose6d_infer": _parse_pose6d,

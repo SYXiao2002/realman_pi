@@ -11,6 +11,15 @@ app.innerHTML = `<div class="pose-page"><header class="pose-header"><h1>6D 位�
 <main class="pose-main"><div class="pose-toolbar"><label>采集分割对象<select id="capture-object"><option value="eu_plug">欧标插头</option></select></label><button id="capture" class="button primary">采集并自动分割</button><a id="download" class="button secondary" hidden>下载 RGB</a><label>手工 Mask<input id="mask" type="file" accept="image/png" disabled></label><label>解算 OBJ<select id="object"><option value="eu_plug">欧规插头</option></select></label><label>位姿算法<select id="algorithm"><option value="foundationpose">FoundationPose</option></select></label><button id="infer" class="button primary" disabled>解算所选实例</button><button id="batch-infer" class="button secondary" disabled>WAPR 批量推理</button></div>
 <a id="history-result" href="/6d_pose_history/" target="_blank" rel="noopener" hidden>查看本次历史</a><div id="state" class="pose-status" role="status">等待采集</div><section class="pose-detections"><div class="pose-detection-head"><h2>检测与分割</h2><p id="vision-timings">等待采集</p></div><div id="instance-list" class="pose-instance-list" aria-live="polite"></div></section><section id="batch-section" class="pose-detections" hidden><div class="pose-detection-head"><h2>WAPR 批量推理</h2><p id="batch-timings"></p></div><div id="batch-results" class="pose-instance-list" aria-live="polite"></div></section><div class="pose-workspace"><div><div class="pose-images"><figure><img id="rgb" alt="采集 RGB"><figcaption>RGB</figcaption></figure><figure><img id="depth" alt="对齐深度"><figcaption>Depth</figcaption></figure><figure class="pose-instance-image"><img id="instances-overview" alt="全部实例 ID 与检测框总览"><figcaption>实例总览 · #编号对应上方选择列表</figcaption></figure><figure class="pose-instance-image"><img id="overlay" alt="所选 SAM 实例、手工 Mask 或解算结果预览"><figcaption id="overlay-caption">所选实例 / 解算结果</figcaption></figure><figure id="score-preview" class="pose-score-image" hidden><figcaption id="score-preview-caption">vis_score · FP 最高分候选 · RGB / Depth 对比</figcaption><a id="score-preview-link" target="_blank" rel="noopener" title="打开完整 vis_score 图"><img id="score-preview-image" alt="vis_score 最高分候选，含候选 ID、分数与 RGB / Depth 对比" hidden></a><p id="score-preview-status" role="status"></p></figure></div><canvas id="viewer" class="pose-viewer" aria-label="RGB-D 点云、模型、选中吸取方式、坐标系、准备位与配置工作区"></canvas><div class="pose-legend"><label><input id="show-tangent" type="checkbox" checked>切向参考 t（青）</label><label><input id="show-camera" type="checkbox" checked>相机坐标系</label><label><input id="show-tool" type="checkbox" checked>当前 TCP</label><label><input id="show-prepare" type="checkbox" checked><span id="prepare-legend">准备位 +40 mm（紫）</span></label><label><input id="show-workspace" type="checkbox" checked>配置工作区</label><button id="fit-view" class="button secondary">显示全部</button><small>坐标轴 X 红 / Y 绿 / Z 蓝；橙色为朝外法向 n，接触系 +Z = −n。</small><small id="frames-state">采集后显示当前 TCP；相机坐标系为冻结采集帧。</small><small id="workspace-state">等待配置工作区。</small></div></div>
 <aside class="pose-side"><section><h2>观测</h2><p id="observation">尚未采集</p></section><section><h2>几何验证</h2><p id="warning">尚未解算</p><p id="pose-score">尚未解算</p><pre id="metrics" class="pose-metrics"></pre></section><section><h2>吸盘与运动</h2><div id="vacuum-status" aria-label="吸盘状态"></div><div class="tool-power-control"><label><input id="tool-power" type="checkbox" disabled><span>右臂工具端 24V</span></label><span id="tool-power-state" role="status">等待电源状态</span></div><div class="pose-controls"><label class="wide">控制器 TCP<select id="controller-tool"><option value="tcpsuck">吸盘 · tcpsuck</option><option value="tcpgrip">夹爪 · tcpgrip</option></select></label><button id="apply-tool" class="button secondary wide">切换 TCP</button><p id="tool-state" class="wide">等待控制器工具状态</p><label class="wide">吸取方式<select id="grasp" disabled></select></label><div class="tcp-target-panel wide"><h2>吸取 TCP 目标</h2><pre id="tcp-target" class="pose-metrics">选择吸取方式后显示</pre><small id="tcp-target-note">显示所选吸取方式的目标 TCP；吸取位与准备位姿态以 BASE 坐标系表示。</small></div><label>当前 x / mm<input id="distance" type="text" value="—" readonly></label><label>单次步长 / mm<input id="step" type="number" min="0.1" max="500" step="0.1" value="1"></label><label class="wide review"><input id="review" type="checkbox" disabled><span>已复核位姿、告警、完整运动路径与吸盘方向；当前位到准备位、提升与回程未做障碍检测</span></label><button id="prepare" class="button secondary wide" disabled>移动到 +40 mm 准备位</button><div class="step-buttons wide"><button id="minus" class="button secondary" title="靠近物体" aria-label="靠近物体" disabled>−</button><button id="plus" class="button secondary" title="远离物体" aria-label="远离物体" disabled>+</button></div><small id="auto-vacuum" class="wide">提升后读取真空开关：已吸附则 MOVEJ 回初始姿态，确认到位后 MOVEJ 放置并关闭吸盘，再 MOVEJ 回初始姿态；未吸附则在提升位直接关闭。</small><button id="auto-suction" class="button primary wide" disabled>自动接近并提升</button><small id="auto-path" class="wide">自动路径：40 → 5 → 0 mm，BASE +Z 提升 50 mm</small><button id="stop-motion" class="button secondary wide" disabled>停止 / 关闭运动会话</button><p id="motion" class="wide">运动未就绪</p><small id="cup-info" class="wide">吸盘尺寸由配置提供；细线圈表示人工标注接触区域。</small></div></section></aside></div></main></div>`;
+const continuousButton = document.createElement("button");
+continuousButton.id = "continuous-toggle"; continuousButton.type = "button";
+continuousButton.className = "button primary"; continuousButton.textContent = "开始持续吸取";
+document.querySelector(".pose-toolbar")!.append(continuousButton);
+const continuousPanel = document.createElement("section");
+continuousPanel.className = "pose-continuous";
+continuousPanel.innerHTML = `<div><strong>持续吸取</strong><span id="continuous-status" role="status">未运行</span></div><p id="continuous-detail">启动后自动采集、WAPR 批量解算并循环吸取；真空未建立时回初始位并短暂冷却该目标。</p><small id="continuous-counts">成功 0 · 未吸住 0 · 空周期 0</small>`;
+document.querySelector("#state")!.after(continuousPanel);
+document.querySelector("#auto-vacuum")!.textContent = "提升后读取真空开关：确认吸住则回初始姿态、放置、关吸盘并回初始姿态；明确未吸住则关吸盘、回初始姿态，并对该目标短暂冷却；真空状态未知时暂停循环。";
 const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const vacuumIndicators = new VacuumIndicators(el("vacuum-status"));
 const canvas = el<HTMLCanvasElement>("viewer"), renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
@@ -218,7 +227,67 @@ let placeJointDegrees: number[] = [];
 let toolPowerAvailable = false, toolPowerVoltage: number | null = null;
 let toolPowerSetPending = "", toolPowerSetRequested: boolean | null = null;
 let toolPowerStatusPending = "", toolPowerError = "";
+let continuousRunId = "", continuousStartRequest = "", continuousStatusRequest = "";
+let continuousStarting = false, continuousActive = false, continuousState = "idle";
+let continuousCounts = { success: 0, miss: 0, empty: 0, cooled: 0, target: "" };
 const state = (text: string, error = false) => { el("state").textContent = text; el("state").dataset.error = String(error); };
+function applyContinuousStatus(message: Message) {
+  if (message.run_id && (continuousRunId === "" || message.run_id === continuousRunId)) {
+    continuousRunId = String(message.run_id);
+  }
+  continuousState = String(message.state || "idle");
+  if (message.success_count != null) continuousCounts.success = Number(message.success_count) || 0;
+  if (message.miss_count != null) continuousCounts.miss = Number(message.miss_count) || 0;
+  if (message.empty_count != null) continuousCounts.empty = Number(message.empty_count) || 0;
+  if (message.cooled_count != null) continuousCounts.cooled = Number(message.cooled_count) || 0;
+  if (message.target_instance_id != null) continuousCounts.target = String(message.target_instance_id || "");
+  continuousStarting = false;
+  continuousActive = ["starting", "running", "stopping"].includes(continuousState);
+  const stages: Record<string, string> = { capture: "采集", segment: "YOLO / SAM2", wapr_batch: "WAPR batch",
+    no_target: "等待目标", no_candidate: "等待可用位姿", vision_retry: "视觉重试", select_target: "随机选目标",
+    prepare: "移动准备位", suction: "接近与吸取", close_cycle: "关闭运动会话", cycle_complete: "周期完成",
+    stopped: "已停止", fault: "故障暂停" };
+  const label = continuousState === "running" ? `运行中 · 第 ${message.cycle || 0} 轮 · ${stages[message.stage] || "准备中"}`
+    : continuousState === "stopping" ? "正在安全停止…"
+    : continuousState === "fault" ? "已暂停 · 故障"
+    : continuousState === "stopped" ? "已停止"
+    : "未运行";
+  el("continuous-status").textContent = label;
+  el("continuous-status").dataset.state = continuousState;
+  el("continuous-detail").textContent = String(message.message || "持续吸取未运行");
+  el("continuous-counts").textContent = `成功 ${continuousCounts.success} · 未吸住 ${continuousCounts.miss} · 空周期 ${continuousCounts.empty}`
+    + (continuousCounts.cooled ? ` · 冷却跳过 ${continuousCounts.cooled}` : "")
+    + (continuousCounts.target ? ` · 目标 ${continuousCounts.target}` : "");
+  const button = el<HTMLButtonElement>("continuous-toggle");
+  button.textContent = continuousActive ? (continuousState === "stopping" ? "正在停止…" : "停止持续吸取") : "开始持续吸取";
+  button.classList.toggle("danger", continuousActive);
+  button.disabled = continuousStarting || continuousState === "stopping" || !socket || socket.readyState !== WebSocket.OPEN;
+  update();
+}
+function requestContinuousStatus() {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  continuousStatusRequest = crypto.randomUUID();
+  socket.send(JSON.stringify({ type: "pose6d_continuous_status", request_id: continuousStatusRequest }));
+}
+function startOrStopContinuous() {
+  if (!socket || socket.readyState !== WebSocket.OPEN || continuousStarting) return;
+  if (continuousActive) {
+    if (!continuousRunId) return;
+    socket.send(JSON.stringify({ type: "pose6d_continuous_stop", request_id: crypto.randomUUID(), run_id: continuousRunId }));
+    continuousState = "stopping"; applyContinuousStatus({ state: "stopping", run_id: continuousRunId,
+      message: "停止已请求：完成当前安全步骤后不再开始下一轮" });
+    return;
+  }
+  // A new run gets a new backend identity; do not filter its frame events by
+  // the previous run's id after a stop or fault.
+  continuousRunId = "";
+  continuousCounts = { success: 0, miss: 0, empty: 0, cooled: 0, target: "" };
+  continuousStarting = true;
+  continuousStartRequest = crypto.randomUUID();
+  state("正在启动持续吸取…"); update();
+  socket.send(JSON.stringify({ type: "pose6d_continuous_start", request_id: continuousStartRequest,
+    object_id: el<HTMLSelectElement>("object").value }));
+}
 // 检测/分割与算法解算的计时分两段独立存储：视觉段在分割完成时刷新，算法段在每次解算结果到达时整体替换，避免多次解算累加。
 function renderTimings() {
   el("vision-timings").textContent = [visionTimingText, algorithmTimingText].filter(Boolean).join("\n") || "等待采集";
@@ -353,21 +422,25 @@ function setToolPower(enabled: boolean) {
 }
 function update() {
   const online = !!socket && socket.readyState === WebSocket.OPEN;
+  const continuousLocked = continuousActive || continuousStarting;
+  const continuousButton = el<HTMLButtonElement>("continuous-toggle");
+  continuousButton.disabled = !online || continuousStarting || continuousState === "stopping"
+    || (!continuousActive && (!!pending || !!motionPending || !!motionSession));
   const power = el<HTMLInputElement>("tool-power");
   power.checked = toolPowerSetPending && toolPowerSetRequested !== null
     ? toolPowerSetRequested
     : toolPowerAvailable && toolPowerVoltage === 24;
-  power.disabled = !online || !toolPowerAvailable || !!toolPowerSetPending || !!pending || !!motionPending || !!motionSession;
-  el<HTMLButtonElement>("apply-tool").disabled = !online || !!pending || !!motionPending || !!motionSession;
-  el<HTMLButtonElement>("capture").disabled = !online || !!pending || !!motionPending || !!motionSession;
-  el<HTMLSelectElement>("capture-object").disabled = !online || !!pending || !!motionPending || !!motionSession;
-  el<HTMLSelectElement>("object").disabled = !online || !!pending || !!motionPending || !!motionSession;
-  el<HTMLSelectElement>("algorithm").disabled = !online || !!pending || !!motionPending || !!motionSession;
-  el<HTMLInputElement>("mask").disabled = !observation || !!pending || !!motionPending || !!motionSession;
-  el<HTMLButtonElement>("infer").disabled = !observation || (!mask && !selectedInstance) || !!pending || !!motionPending || !!motionSession;
-  const batchReady = observation && instances.filter(i => i.status === "ok").length >= 2 && !pending && !motionPending && !motionSession;
+  power.disabled = !online || !toolPowerAvailable || !!toolPowerSetPending || !!pending || !!motionPending || !!motionSession || continuousLocked;
+  el<HTMLButtonElement>("apply-tool").disabled = !online || !!pending || !!motionPending || !!motionSession || continuousLocked;
+  el<HTMLButtonElement>("capture").disabled = !online || !!pending || !!motionPending || !!motionSession || continuousLocked;
+  el<HTMLSelectElement>("capture-object").disabled = !online || !!pending || !!motionPending || !!motionSession || continuousLocked;
+  el<HTMLSelectElement>("object").disabled = !online || !!pending || !!motionPending || !!motionSession || continuousLocked;
+  el<HTMLSelectElement>("algorithm").disabled = !online || !!pending || !!motionPending || !!motionSession || continuousLocked;
+  el<HTMLInputElement>("mask").disabled = !observation || !!pending || !!motionPending || !!motionSession || continuousLocked;
+  el<HTMLButtonElement>("infer").disabled = !observation || (!mask && !selectedInstance) || !!pending || !!motionPending || !!motionSession || continuousLocked;
+  const batchReady = observation && instances.filter(i => i.status === "ok" && Number(i.valid_depth_pixels) >= 4).length >= 1 && !pending && !motionPending && !motionSession && !continuousLocked;
   el<HTMLButtonElement>("batch-infer").disabled = !batchReady;
-  const checked = el<HTMLInputElement>("review").checked, locked = !!motionPending || !!toolPowerSetPending || !online;
+  const checked = el<HTMLInputElement>("review").checked, locked = !!motionPending || !!toolPowerSetPending || !online || continuousLocked;
   const selectedGrasp = grasps.find(grasp => grasp.grasp_id === el<HTMLSelectElement>("grasp").value);
   const pregraspKnownUnreachable = selectedGrasp?.pregrasp_ik?.checked === true
     && selectedGrasp.pregrasp_ik.reachable === false;
@@ -382,10 +455,10 @@ function update() {
   el<HTMLSelectElement>("grasp").disabled = !grasps.length || !!motionSession || locked;
   for (const button of Array.from(el("instance-list").querySelectorAll<HTMLButtonElement>("button[data-instance-id]"))) {
     const item = instances.find((candidate) => candidate.instance_id === button.dataset.instanceId);
-    button.disabled = !item || item.status !== "ok" || Number(item.valid_depth_pixels) < 4 || !!pending || !!motionSession;
+    button.disabled = !item || item.status !== "ok" || Number(item.valid_depth_pixels) < 4 || !!pending || !!motionSession || continuousLocked;
   }
   for (const button of Array.from(el("batch-results").querySelectorAll<HTMLButtonElement>("button[data-instance-id]"))) {
-    button.disabled = button.dataset.status !== "ok" || !!pending || !!motionPending || !!motionSession;
+    button.disabled = button.dataset.status !== "ok" || !!pending || !!motionPending || !!motionSession || continuousLocked;
   }
 }
 function applyMotion(msg: Message) {
@@ -405,6 +478,7 @@ function applyMotion(msg: Message) {
   else if (msg.state === "placing") el<HTMLInputElement>("distance").value = "前往放置位";
   else if (msg.state === "placed") el<HTMLInputElement>("distance").value = "已到放置位";
   else if (msg.state === "lifted") el<HTMLInputElement>("distance").value = "提升完成";
+  else if (msg.state === "missed") el<HTMLInputElement>("distance").value = "未吸到，已回初始位";
   else if (msg.state === "blocked") el<HTMLInputElement>("distance").value = "位置未确认";
   if (msg.message) el("motion").textContent = msg.message;
   if (msg.state === "ready") el<HTMLInputElement>("review").disabled = true;
@@ -454,12 +528,41 @@ function onMotionEvent(msg: Message) {
 function connect() {
   socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   socket.onopen = () => {
-    el("connection").textContent = "已连接"; requestToolPowerStatus(); update();
+    el("connection").textContent = "已连接"; requestToolPowerStatus(); requestContinuousStatus(); update();
   };
-  socket.onclose = () => { vacuumIndicators.disconnect(); window.clearTimeout(requestTimer); pending = ""; motionPending = ""; stopPending = ""; toolPowerAvailable = false; toolPowerVoltage = null; toolPowerSetPending = ""; toolPowerSetRequested = null; toolPowerStatusPending = ""; toolPowerError = "连接中断，电源状态未知"; el("tool-power-state").textContent = toolPowerError; el("tool-power-state").dataset.error = "true"; el("connection").textContent = "未连接"; state("连接中断；已下发的运动可能继续，请确认实际 TCP", true); clearObservation(); update(); setTimeout(connect, 2000); };
+  socket.onclose = () => { vacuumIndicators.disconnect(); window.clearTimeout(requestTimer); pending = ""; motionPending = ""; stopPending = ""; continuousStarting = false; continuousActive = false; continuousRunId = ""; toolPowerAvailable = false; toolPowerVoltage = null; toolPowerSetPending = ""; toolPowerSetRequested = null; toolPowerStatusPending = ""; toolPowerError = "连接中断，电源状态未知"; el("tool-power-state").textContent = toolPowerError; el("tool-power-state").dataset.error = "true"; el("connection").textContent = "未连接"; state("连接中断；持续任务将停止开启新周期，请确认实际 TCP", true); clearObservation(); update(); setTimeout(connect, 2000); };
   socket.onmessage = (event) => {
     const msg = JSON.parse(event.data);
     vacuumIndicators.receive(msg);
+    if (msg.type === "pose6d_continuous_status") {
+      const isOurStart = msg.request_id === continuousStartRequest;
+      const isOurStatus = msg.request_id === continuousStatusRequest;
+      const isOurRun = !!msg.run_id && (!continuousRunId || msg.run_id === continuousRunId);
+      if (isOurStart || isOurStatus || isOurRun) {
+        if (isOurStart && typeof msg.run_id === "string") continuousRunId = msg.run_id;
+        applyContinuousStatus(msg);
+        if (isOurStart) continuousStartRequest = "";
+        if (isOurStatus) continuousStatusRequest = "";
+        if (msg.message) state(msg.message, msg.state === "fault");
+      }
+      return;
+    }
+    if (msg.type === "pose6d_error" && msg.request_id === continuousStartRequest) {
+      continuousStartRequest = ""; continuousStarting = false; continuousActive = false;
+      continuousState = "fault"; el("continuous-status").textContent = "启动失败";
+      el("continuous-detail").textContent = String(msg.message || "持续吸取启动失败");
+      state(String(msg.message || "持续吸取启动失败"), true); update(); return;
+    }
+    const isContinuousEvent = !!msg.run_id && !!continuousRunId && msg.run_id === continuousRunId;
+    if (isContinuousEvent && msg.type === "pose6d_error" && msg.motion) {
+      onMotionEvent(msg);
+      applyContinuousStatus({ type: "pose6d_continuous_status", run_id: continuousRunId, state: "fault",
+        cycle: Number(msg.cycle || 0), message: String(msg.message || "运动故障，持续吸取已暂停"),
+        success_count: Number(el("continuous-counts").textContent.match(/成功 (\d+)/)?.[1] || 0),
+        miss_count: Number(el("continuous-counts").textContent.match(/未吸住 (\d+)/)?.[1] || 0),
+        empty_count: Number(el("continuous-counts").textContent.match(/空周期 (\d+)/)?.[1] || 0) });
+      state(String(msg.message || "运动故障，持续吸取已暂停"), true); return;
+    }
     if (msg.type === "tool_power_state" && msg.arm === "r") {
       const isStatusResponse = msg.request_id === toolPowerStatusPending;
       const isSetResponse = msg.request_id === toolPowerSetPending;
@@ -488,7 +591,7 @@ function connect() {
       el("tool-state").textContent = `当前 ${msg.tool_name} · 已验证匹配`;
       state(`${msg.tool_name} 已选中，请重新采集和解算`); update(); return;
     }
-    if (msg.type === "pose6d_vision_progress" && msg.request_id === pending && msg.observation_id === observation) {
+    if (msg.type === "pose6d_vision_progress" && (msg.request_id === pending || isContinuousEvent) && msg.observation_id === observation) {
       state(msg.message || (msg.stage === "yolo" ? "YOLO 正在检测" : "SAM2 正在分割"));
       if (msg.stage === "yolo") { visionTimingText = "YOLO 正在检测…"; renderTimings(); }
       else if (msg.stage === "sam2") {
@@ -496,17 +599,17 @@ function connect() {
       }
       return;
     }
-    if (!msg.request_id || msg.request_id !== pending) return;
-    window.clearTimeout(requestTimer); pending = "";
+    if (!isContinuousEvent && (!msg.request_id || msg.request_id !== pending)) return;
+    if (!isContinuousEvent) { window.clearTimeout(requestTimer); pending = ""; }
     if (msg.type === "pose6d_error" || msg.type === "error") state(msg.message, true);
     else if (msg.type === "pose6d_capture") {
       clearObservation(); observation = msg.observation_id; el<HTMLImageElement>("rgb").src = msg.rgb; el<HTMLImageElement>("depth").src = msg.depth;
       frozenBaseCamera = msg.T_base_camera ? matrix(msg.T_base_camera) : null; receiveWorkspace(msg); updateFrames(); fitView();
       const download = el<HTMLAnchorElement>("download"); download.href = msg.rgb; download.download = `rgb-${observation}.png`; download.hidden = false;
-      const objectLabel = el<HTMLSelectElement>("capture-object").selectedOptions[0]?.textContent || msg.object_id;
+      const objectLabel = msg.object_label || el<HTMLSelectElement>("capture-object").selectedOptions[0]?.textContent || msg.object_id;
       el("observation").textContent = `${objectLabel} · ${msg.profile} · ${msg.width}×${msg.height} · ${msg.camera_frame} · ${msg.calibration}`;
       state("图像已冻结，正在运行 YOLO 检测和 SAM 分割");
-      send("pose6d_segment", { observation_id: observation });
+      if (!isContinuousEvent) send("pose6d_segment", { observation_id: observation });
     } else if (msg.type === "pose6d_instances" && msg.observation_id === observation) {
       instances = Array.isArray(msg.detections) ? msg.detections : [];
       mask = ""; selectedInstance = ""; el<HTMLImageElement>("instances-overview").src = msg.detection_overlay || "";
@@ -534,6 +637,12 @@ function connect() {
       el<HTMLImageElement>("overlay").src = maskPreview;
       state(`已选择 ${selectedInstance} · 前景 ${msg.mask_pixels} px · 有效深度 ${msg.valid_depth_pixels} px`);
     } else if (msg.type === "pose6d_result" && msg.observation_id === observation) {
+      if (isContinuousEvent && typeof msg.instance_id === "string") {
+        selectedInstance = msg.instance_id;
+        for (const row of Array.from(el("batch-results").querySelectorAll<HTMLButtonElement>("button[data-instance-id]"))) {
+          row.dataset.selected = String(row.dataset.instanceId === selectedInstance);
+        }
+      }
       const historyLink = el<HTMLAnchorElement>("history-result");
       if (typeof msg.history_id === "string" && /^\d+$/.test(msg.history_id)) {
         historyLink.href = `/6d_pose_history/${msg.history_id}/`; historyLink.hidden = false;
@@ -563,7 +672,7 @@ function connect() {
       const yamlHome = Array.isArray(configuredHome) && configuredHome.length === 6 && configuredHome.every(Number.isFinite);
       const homeLabel = yamlHome ? "初始姿态（YAML）" : "控制器初始姿态";
       const homeDescription = yamlHome ? `初始关节角 [${configuredHome.map((value: number) => value.toFixed(3)).join(", ")}]°；` : "";
-      el("auto-path").textContent = `自动路径：${prepareDistanceMm.toFixed(0)} → ${secondPrepareDistanceMm.toFixed(0)} → ${(-contactOffsetMm).toFixed(0)} mm，BASE +Z 提升 ${liftHeightMm.toFixed(0)} mm；${homeDescription}吸到后 MOVEJ 回${homeLabel} → 确认到位 → MOVEJ 放置，关节角 ${placeJointDegrees.length ? `[${placeJointDegrees.map(value => value.toFixed(3)).join(", ")}]°` : "未配置"} → 关闭吸盘 → MOVEJ 回初始姿态`;
+      el("auto-path").textContent = `自动路径：${prepareDistanceMm.toFixed(0)} → ${secondPrepareDistanceMm.toFixed(0)} → ${(-contactOffsetMm).toFixed(0)} mm，BASE +Z 提升 ${liftHeightMm.toFixed(0)} mm；${homeDescription}吸到后 MOVEJ 回${homeLabel} → 确认到位 → MOVEJ 放置，关节角 ${placeJointDegrees.length ? `[${placeJointDegrees.map(value => value.toFixed(3)).join(", ")}]°` : "未配置"} → 关闭吸盘 → MOVEJ 回初始姿态；未吸到则关吸盘并回初始姿态`;
       draw(msg); resultId = msg.result_id; motionReady = msg.motion_ready; motionState = "review";
       const cupMm = Number(msg.suction?.cup_diameter_m ?? .01) * 1000;
       el("cup-info").textContent = `吸盘实物直径 ${cupMm.toFixed(1)} mm，细线圈表示人工标注接触区域。`;
@@ -605,7 +714,9 @@ function connect() {
         btn.dataset.status = item.status;
         btn.dataset.selected = String(item.instance_id === selectedInstance);
         btn.dataset.suctionReady = String(item.suction_ready === true);
+        btn.dataset.suctionCandidateReady = String(item.suction_candidate_ready === true);
         btn.dataset.poseReliable = String(item.pose_reliable !== false);
+        btn.dataset.screeningStatus = String(item.screening_status || "unknown");
         const det = instances.find(i => i.instance_id === item.instance_id);
         const detId = det?.detection_id ?? "?";
         const idLabel = document.createElement("strong");
@@ -623,11 +734,22 @@ function connect() {
             ready.className = "pose-instance-ready";
             ready.textContent = " · 吸取可用";
             btn.append(ready);
+            if (item.screening_status !== "pass_screening") {
+              const screening = document.createElement("span");
+              screening.className = "pose-instance-screening-note";
+              screening.textContent = ` · screening ${item.screening_status || "unknown"}（仅诊断）`;
+              btn.append(screening);
+            }
           } else if (item.pose_reliable === false) {
             const unreliable = document.createElement("span");
             unreliable.className = "pose-instance-unreliable";
             unreliable.textContent = ` · 6D低可靠，吸取方式不可靠（within_group < ${Number(item.reliability_threshold).toFixed(3)}）`;
             btn.append(unreliable);
+          } else if (item.suction_candidate_ready === true) {
+            const screening = document.createElement("span");
+            screening.className = "pose-instance-screening-warning";
+            screening.textContent = " · 吸取候选暂不可执行";
+            btn.append(screening);
           }
           if (item.score_preview_available === true && item.archive_status === "complete"
               && typeof item.history_id === "string" && /^\d+$/.test(item.history_id)) {
@@ -644,7 +766,7 @@ function connect() {
         btn.title = item.pose_reliable === false
           ? `${item.instance_id} · within_group ${item.within_group} 低于可靠性阈值 ${item.reliability_threshold}：6D 位姿和所有吸取方式均按低可靠处理 · 点击加载并审阅`
           : item.suction_ready === true
-          ? `${item.instance_id} · ${item.suction_grasp_id || "存在可用吸取方式"}：准备位和吸取位有解、workspace 通过、吸取路径 clear · 点击加载并审阅`
+          ? `${item.instance_id} · ${item.suction_grasp_id || "存在可用吸取方式"}：位姿可靠、准备位和吸取位有解、workspace 通过、吸取路径 clear · 自动模式可选${item.screening_status && item.screening_status !== "pass_screening" ? ` · screening=${item.screening_status}（仅诊断）` : ""}`
           : `${item.instance_id} · 点击加载该 WAPR 位姿并审阅吸取方式`;
         btn.onclick = () => {
           if (item.status !== "ok") return;
@@ -708,5 +830,6 @@ el<HTMLButtonElement>("minus").onclick = () => sendMotion("jog", { session_id: m
 el<HTMLButtonElement>("plus").onclick = () => sendMotion("jog", { session_id: motionSession, step_mm: Math.abs(Number(el<HTMLInputElement>("step").value)) });
 el<HTMLButtonElement>("auto-suction").onclick = () => sendMotion("auto_suction", { session_id: motionSession });
 el<HTMLButtonElement>("stop-motion").onclick = () => sendMotion("stop", { session_id: motionSession });
+el<HTMLButtonElement>("continuous-toggle").onclick = startOrStopContinuous;
 window.setInterval(() => requestToolPowerStatus(), 5000);
 connect(); update();
