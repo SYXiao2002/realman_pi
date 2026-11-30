@@ -227,8 +227,6 @@ class MotionRosPort:
 
     def _service(self, client, request, *, on_late=None, read_only=False):
         control_timeout = float(self.config["service_timeout_sec"])
-        timeout = (float(self.config.get("read_service_timeout_sec", control_timeout))
-                   if read_only else control_timeout)
         name = getattr(client, "srv_name", None)
         if not name:
             name = next((f"/{self.arm}/{suffix}" for attr, suffix in (
@@ -244,16 +242,28 @@ class MotionRosPort:
                                    if request.operation == getattr(TaskControl.Request, label)), "OTHER")
             operation += f" ({task_operation})"
             status_query = request.operation == TaskControl.Request.STATUS
-        if not client.wait_for_service(timeout_sec=control_timeout):
-            raise TimeoutError(f"{operation} unavailable after {control_timeout:g}s waiting for service discovery")
+        timeout = control_timeout
+        if read_only or status_query:
+            timeout = float(
+                self.config.get("read_service_timeout_sec", control_timeout)
+            )
+        if not client.wait_for_service(timeout_sec=timeout):
+            raise TimeoutError(
+                f"{operation} unavailable after {timeout:g}s waiting for service discovery"
+            )
         future = client.call_async(request)
         started = time.monotonic()
 
         def wait():
-            response = self._wait_future(future, timeout, operation=operation, read_only=read_only or status_query)
+            response = self._wait_future(
+                future, timeout, operation=operation,
+                read_only=read_only or status_query,
+            )
             elapsed = time.monotonic() - started
-            if read_only and elapsed > control_timeout:
-                self.node.get_logger().warning(f"slow {operation}: response received after {elapsed:.3f}s")
+            if (read_only or status_query) and elapsed > control_timeout:
+                self.node.get_logger().warning(
+                    f"slow {operation}: response received after {elapsed:.3f}s"
+                )
             return response
 
         if on_late is not None:

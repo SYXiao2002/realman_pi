@@ -45,8 +45,10 @@ class Client:
     def __init__(self, response=None):
         self.response = response
         self.requests = []
+        self.waits = []
 
     def wait_for_service(self, timeout_sec):
+        self.waits.append(timeout_sec)
         return True
 
     def call_async(self, request):
@@ -177,7 +179,38 @@ def test_read_timeout_names_endpoint_and_budget_and_accepts_reply_at_deadline(mo
     assert len(adapter.init_pose.requests) == 1
 
 
-@pytest.mark.parametrize("operation", ["power", "status", "renew", "acquire"])
+def test_task_status_uses_read_only_timeout_without_retrying(monkeypatch):
+    adapter, _stop = port(monkeypatch, Action(), timeout=3)
+    adapter.config["read_service_timeout_sec"] = 8
+    response = SimpleNamespace(success=True, leased=True, expired=False, message="valid")
+    client, timer = delayed_client(monkeypatch, response, delay=4)
+    adapter.task = client
+
+    assert adapter._task_status("private-token").leased is True
+
+    assert 4 <= timer["now"] < 8
+    assert len(client.requests) == 1
+    assert client.waits == [8]
+    assert any("slow ROS service /r/task_control (STATUS)" in message
+               for message in adapter.node.logs)
+
+
+def test_task_status_timeout_reports_read_only_budget(monkeypatch):
+    adapter, _stop = port(monkeypatch, Action(), timeout=3)
+    adapter.config["read_service_timeout_sec"] = 8
+    response = SimpleNamespace(success=True, leased=True, expired=False, message="valid")
+    client, timer = delayed_client(monkeypatch, response, delay=9)
+    adapter.task = client
+
+    with pytest.raises(TimeoutError, match=r"/r/task_control \(STATUS\).*after 8s.*read-only response unavailable"):
+        adapter._task_status("private-token")
+
+    assert 8 <= timer["now"] < 9
+    assert len(client.requests) == 1
+    assert client.waits == [8]
+
+
+@pytest.mark.parametrize("operation", ["power", "renew", "acquire"])
 def test_read_budget_does_not_extend_control_deadlines_or_retry_commands(monkeypatch, operation):
     adapter, _stop = port(monkeypatch, Action(), timeout=3)
     adapter.config["read_service_timeout_sec"] = 8
