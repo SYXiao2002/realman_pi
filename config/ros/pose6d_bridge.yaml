@@ -99,11 +99,11 @@ motion:
   # Transit/placement bypass grasp workspace bounds.
   place_joint_degrees: [95.045, 11.965, 106.228, -1.437, 54.787, 10.14]
   # Each segment has its own SDK speed percentage (integer 1..100).
-  prepare_velocity_percent: 100
-  approach_velocity_percent: 50
-  contact_velocity_percent: 10
+  prepare_velocity_percent: 50
+  approach_velocity_percent: 100
+  contact_velocity_percent: 50
   lift_velocity_percent: 100
-  home_velocity_percent: 10
+  home_velocity_percent: 100
   place_velocity_percent: 100
   return_velocity_percent: 100
   # Per-segment motion timeout in seconds; allow more time for slower moves.
