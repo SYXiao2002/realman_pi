@@ -5,7 +5,7 @@ import threading
 
 import numpy as np
 
-from pose6d.geometry import matrix_to_xyzrpy, rigid
+from pose6d.geometry import matrix_to_xyzrpy, rigid, tcp_targets
 
 
 def unknown(reason):
@@ -136,17 +136,84 @@ class NativeIkSdkPort:
         return unknown({-1: "SDK_INVALID_REFERENCE_JOINTS",
                         -2: "SDK_INVALID_ORIENTATION"}.get(status, f"SDK_ERROR_{status}"))
 
+    def solve_preferred(self, T_base_camera, T_camera_tcp, T_flange_tcp, q_ref_degrees,
+                        minimum_joint_degrees, maximum_joint_degrees, joint_weights):
+        """Solve using live controller limits and return the SDK weighted best branch."""
+        try:
+            minimum = np.asarray(minimum_joint_degrees, dtype=np.float64)
+            maximum = np.asarray(maximum_joint_degrees, dtype=np.float64)
+            weights = np.asarray(joint_weights, dtype=np.float64)
+            q_ref = np.asarray(q_ref_degrees, dtype=np.float64)
+            if (minimum.shape != (6,) or maximum.shape != (6,) or weights.shape != (6,)
+                    or q_ref.shape != (6,) or not all(np.isfinite(values).all()
+                        for values in (minimum, maximum, weights, q_ref))
+                    or np.any(minimum >= maximum) or np.any(weights <= 0)):
+                return {**unknown("INVALID_IK_SELECTION_CONFIG"), "joint_solution_degrees": None}
+            target_base_tcp = rigid(T_base_camera) @ rigid(T_camera_tcp)
+            target_base_flange = target_base_tcp @ np.linalg.inv(rigid(T_flange_tcp))
+            pose = matrix_to_xyzrpy(target_base_flange)
+        except (TypeError, ValueError, np.linalg.LinAlgError):
+            return {**unknown("INVALID_POSE_OR_IK_SELECTION_CONFIG"), "joint_solution_degrees": None}
+        if self._sdk_api is None:
+            return {**unknown("SDK_UNAVAILABLE"), "joint_solution_degrees": None}
 
-def tcp_targets(T_base_camera, suction_tcp, prepare_tcp, base_frame):
-    """Return operator-facing target coordinates in mm/degrees."""
-    base = rigid(T_base_camera) if T_base_camera is not None else np.eye(4)
+        try:
+            api = self._sdk_api
+            required = ("rm_algo_set_joint_min_limit", "rm_algo_set_joint_max_limit",
+                        "rm_algo_ikine_check_joint_position_limit", "rm_algo_ikine_select_ik_solve",
+                        "rm_inverse_kinematics_all_solve_t")
+            if any(getattr(api, name, None) is None for name in required):
+                return {**unknown("SDK_LIMIT_OR_SELECTION_API_UNAVAILABLE"), "joint_solution_degrees": None}
+            params = api.rm_inverse_kinematics_params_t([*q_ref.tolist(), 0.0], pose, 1)
+            minimum_buffer = (ctypes.c_float * 6)(*minimum.tolist())
+            maximum_buffer = (ctypes.c_float * 6)(*maximum.tolist())
+            with self._lock:
+                # The SDK algorithm limits are process-global. Set them from the
+                # controller readback immediately before solving under this lock.
+                api.rm_algo_set_joint_min_limit(minimum_buffer)
+                api.rm_algo_set_joint_max_limit(maximum_buffer)
+                result = api.rm_algo_inverse_kinematics_all(None, params)
+                status = int(result.result)
+                count = int(result.num)
+                if status not in (0, 1) or not 0 <= count <= 8:
+                    return {**unknown("SDK_INVALID_RESULT"), "joint_solution_degrees": None}
+                if status == 1 or count == 0:
+                    return {"checked": True, "reachable": False, "valid_solution_count": 0,
+                            "reason": "SDK_NO_SOLUTION", "joint_solution_degrees": None}
 
-    def display(value):
-        if value is None:
-            return None
-        pose = matrix_to_xyzrpy(base @ rigid(value))
-        return {"xyz_mm": (np.asarray(pose[:3]) * 1000).tolist(),
-                "rpy_deg": np.rad2deg(pose[3:]).tolist()}
+                solutions = []
+                for index in range(count):
+                    solution = np.asarray(result.q_solve[index], dtype=np.float64)
+                    if solution.shape != (8,) or not np.isfinite(solution).all():
+                        return {**unknown("SDK_INVALID_SOLUTION"), "joint_solution_degrees": None}
+                    if np.any(solution[:6] < minimum) or np.any(solution[:6] > maximum):
+                        continue
+                    solution_buffer = (ctypes.c_float * 8)(*solution.tolist())
+                    limit_status = int(api.rm_algo_ikine_check_joint_position_limit(ctypes.cast(
+                        solution_buffer, ctypes.POINTER(ctypes.c_float))))
+                    if limit_status == 0:
+                        solutions.append(solution)
+                    elif not 1 <= limit_status <= 6:
+                        return {**unknown("SDK_JOINT_LIMIT_CHECK_FAILED"), "joint_solution_degrees": None}
+                if not solutions:
+                    return {"checked": True, "reachable": False, "valid_solution_count": 0,
+                            "reason": "ALL_SOLUTIONS_OUT_OF_CONTROLLER_LIMITS",
+                            "joint_solution_degrees": None}
 
-    return {"frame": base_frame if T_base_camera is not None else "相机",
-            "suction": display(suction_tcp), "prepare": display(prepare_tcp)}
+                preferred = api.rm_inverse_kinematics_all_solve_t()
+                preferred.result = 0
+                preferred.num = len(solutions)
+                for joint in range(8):
+                    preferred.q_ref[joint] = float(result.q_ref[joint])
+                for index, solution in enumerate(solutions):
+                    for joint in range(8):
+                        preferred.q_solve[index][joint] = float(solution[joint])
+                weight_buffer = (ctypes.c_float * 6)(*weights.tolist())
+                selected_index = int(api.rm_algo_ikine_select_ik_solve(weight_buffer, preferred))
+                if not 0 <= selected_index < len(solutions):
+                    return {**unknown("SDK_IK_SELECTION_FAILED"), "joint_solution_degrees": None}
+                selected = solutions[selected_index][:6]
+                return {"checked": True, "reachable": True, "valid_solution_count": len(solutions),
+                        "reason": None, "joint_solution_degrees": selected.tolist()}
+        except Exception:
+            return {**unknown("SDK_ERROR"), "joint_solution_degrees": None}

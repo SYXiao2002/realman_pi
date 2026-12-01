@@ -24,11 +24,18 @@ class FakeParams:
         self.flag = flag
 
 
+class FakeAllSolutions(ctypes.Structure):
+    _fields_ = [("result", ctypes.c_int), ("num", ctypes.c_int),
+                ("q_ref", ctypes.c_float * 8),
+                ("q_solve", (ctypes.c_float * 8) * 8)]
+
+
 class FakeSdkApi:
     rm_robot_arm_model_e = SimpleNamespace(RM_MODEL_RM_65_E=65)
     rm_force_type_e = SimpleNamespace(RM_MODEL_RM_B_E=0)
     rm_frame_t = FakeFrame
     rm_inverse_kinematics_params_t = FakeParams
+    rm_inverse_kinematics_all_solve_t = FakeAllSolutions
 
     def __init__(self, result=0, num=8, limit_statuses=None, solutions=None):
         self.result = result
@@ -41,6 +48,11 @@ class FakeSdkApi:
         self.toolframes = []
         self.calls = []
         self.limit_checks = []
+        self.minimum_limits = None
+        self.maximum_limits = None
+        self.selection_weights = None
+        self.selection_bundle = None
+        self.selected_index = 0
 
     def rm_algo_init_sys_data(self, model, force):
         self.initialized.append((model, force))
@@ -56,7 +68,31 @@ class FakeSdkApi:
 
     def rm_algo_inverse_kinematics_all(self, handle, params):
         self.calls.append((handle, params))
-        return SimpleNamespace(result=self.result, num=self.num, q_solve=self.solutions)
+        result = FakeAllSolutions()
+        result.result = self.result
+        result.num = self.num
+        for index, value in enumerate(params.q_in[:6]):
+            result.q_ref[index] = value
+        for row in range(self.num):
+            for column, value in enumerate(self.solutions[row]):
+                result.q_solve[row][column] = value
+        return result
+
+    @staticmethod
+    def _float_values(pointer, count):
+        return tuple(float(value) for value in ctypes.cast(
+            pointer, ctypes.POINTER(ctypes.c_float * count)).contents)
+
+    def rm_algo_set_joint_min_limit(self, values):
+        self.minimum_limits = self._float_values(values, 6)
+
+    def rm_algo_set_joint_max_limit(self, values):
+        self.maximum_limits = self._float_values(values, 6)
+
+    def rm_algo_ikine_select_ik_solve(self, weights, params):
+        self.selection_weights = self._float_values(weights, 6)
+        self.selection_bundle = params
+        return self.selected_index
 
     def rm_algo_ikine_check_joint_position_limit(self, q_solve):
         values = ctypes.cast(q_solve, ctypes.POINTER(ctypes.c_float * 8)).contents
@@ -127,6 +163,40 @@ def test_full_ik_counts_only_solutions_inside_joint_limits():
 
     assert result == {"checked": True, "reachable": True,
                       "valid_solution_count": 2, "reason": None}
+
+
+def test_preferred_solver_uses_controller_limits_and_sdk_weighted_branch_selection():
+    sdk = FakeSdkApi(num=2, solutions=[[10, 20, 30, 40, 50, 60, 0, 0],
+                                       [15, 25, 35, 45, 55, 65, 0, 0]])
+    sdk.selected_index = 1
+    port = NativeIkSdkPort(sdk_api=sdk)
+
+    result = port.solve_preferred(
+        np.eye(4), np.eye(4), np.eye(4), [1, 2, 3, 4, 5, 6],
+        [-90] * 6, [90] * 6, [1, 2, 3, 4, 5, 6])
+
+    assert result["checked"] is True and result["reachable"] is True
+    assert result["valid_solution_count"] == 2
+    assert result["joint_solution_degrees"] == [15, 25, 35, 45, 55, 65]
+    assert sdk.minimum_limits == (-90.,) * 6
+    assert sdk.maximum_limits == (90.,) * 6
+    assert sdk.selection_weights == (1., 2., 3., 4., 5., 6.)
+    assert sdk.selection_bundle.num == 2
+
+
+def test_preferred_solver_filters_solutions_against_controller_limits_before_sdk_selection():
+    sdk = FakeSdkApi(num=2, solutions=[[100, 0, 0, 0, 0, 0, 0, 0],
+                                       [20, 0, 0, 0, 0, 0, 0, 0]])
+    sdk.selected_index = 0
+    port = NativeIkSdkPort(sdk_api=sdk)
+
+    result = port.solve_preferred(np.eye(4), np.eye(4), np.eye(4), [0] * 6,
+                                  [-90] * 6, [90] * 6, [1] * 6)
+
+    assert result["reachable"] is True
+    assert result["valid_solution_count"] == 1
+    assert result["joint_solution_degrees"] == [20, 0, 0, 0, 0, 0]
+    assert sdk.selection_bundle.num == 1
 
 
 def test_missing_joint_limit_checker_returns_unknown_not_false_reachability():

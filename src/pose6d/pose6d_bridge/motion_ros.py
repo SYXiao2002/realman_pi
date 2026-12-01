@@ -9,7 +9,14 @@ from action_msgs.msg import GoalStatus
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
 from realman_msgs.action import ExecuteMotion
-from realman_msgs.srv import ForwardKinematics, GetCurrentPose, SelectFrame, SetToolPower, TaskControl
+from realman_msgs.srv import (
+    ForwardKinematics,
+    GetCurrentPose,
+    GetJointLimits,
+    SelectFrame,
+    SetToolPower,
+    TaskControl,
+)
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -50,6 +57,7 @@ class MotionRosPort:
         self.max_joint_velocity_rad_sec = float(max_joint_velocity_rad_sec)
         self.group = ReentrantCallbackGroup()
         self.pose = node.create_client(GetCurrentPose, f"/{arm}/get_current_pose", callback_group=self.group)
+        self.joint_limits = node.create_client(GetJointLimits, f"/{arm}/get_joint_limits", callback_group=self.group)
         self.init_pose = node.create_client(Trigger, f"/{arm}/get_init_pose", callback_group=self.group)
         self.fk = node.create_client(ForwardKinematics, f"/{arm}/forward_kinematics", callback_group=self.group)
         self.task = node.create_client(TaskControl, f"/{arm}/task_control", callback_group=self.group)
@@ -231,6 +239,7 @@ class MotionRosPort:
         if not name:
             name = next((f"/{self.arm}/{suffix}" for attr, suffix in (
                 ("pose", "get_current_pose"), ("fk", "forward_kinematics"), ("init_pose", "get_init_pose"),
+                ("joint_limits", "get_joint_limits"),
                 ("task", "task_control"), ("tool_power", "tool_power_control"),
                 ("tool_power_status", "tool_power_status"),
                 ("select_tool_client", "coordinates/select_tool"), ("stop_client", "stop"))
@@ -306,6 +315,18 @@ class MotionRosPort:
             raise ValueError("controller tool is not verified as the configured suction tool")
         return {key: coordinates.get(key) for key in
                 ("arm", "current_tool", "current_work", "motion_allowed", "matched", "tool_matched", "tool")}
+
+    def controller_joint_limits(self):
+        """Return the live controller's soft joint limits in degrees."""
+        response = self._service(self.joint_limits, GetJointLimits.Request(), read_only=True)
+        if not response.success or response.api2_status != 0:
+            raise ValueError("controller-configured joint soft limits are unavailable: " + response.message)
+        minimum = np.asarray(response.minimum_joint_degrees, dtype=np.float64)
+        maximum = np.asarray(response.maximum_joint_degrees, dtype=np.float64)
+        if (minimum.shape != (6,) or maximum.shape != (6,) or not np.isfinite(minimum).all()
+                or not np.isfinite(maximum).all() or np.any(minimum >= maximum)):
+            raise ValueError("controller returned invalid six-joint soft limits")
+        return minimum.tolist(), maximum.tolist()
 
     def _task_status(self, token=""):
         request = TaskControl.Request()
