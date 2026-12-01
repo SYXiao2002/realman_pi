@@ -250,7 +250,7 @@ def test_batch_selection_builds_a_pose_review_from_the_cached_instance_result(tm
     assert result["overlay"].startswith("data:image/png;base64,")
 
 
-def test_batch_green_marker_requires_both_ik_workspace_and_clear_corridor():
+def test_batch_candidate_requires_ik_workspace_and_no_confirmed_collision():
     grasp = {
         "workspace_valid": True,
         "pregrasp_ik": {"checked": True, "reachable": True},
@@ -263,20 +263,20 @@ def test_batch_green_marker_requires_both_ik_workspace_and_clear_corridor():
         ("pregrasp_ik", {"checked": True, "reachable": False}),
         ("analytic_ik", {"checked": False, "reachable": None}),
         ("suction_collision", {"status": "collision"}),
-        ("suction_collision", {"status": "unknown"}),
     ):
         invalid = {**grasp, field: value}
         assert not PoseBridge._has_reviewable_suction(invalid)
+    assert PoseBridge._has_reviewable_suction({**grasp, "suction_collision": {"status": "unknown"}})
 
 
-def test_batch_infer_returns_score_components_and_automatic_suction_readiness(tmp_path, monkeypatch):
+def test_batch_infer_gates_reliability_before_screening_and_keeps_unknown_collision(tmp_path, monkeypatch):
     mesh = tmp_path / "object.obj"
     mesh.write_text("v 0 0 0\nv .01 0 0\nv 0 .01 0\nf 1 2 3\n")
     annotation = {"grasps": [{"grasp_id": "top"}]}
     store = ObservationStore()
     oid = store.freeze(rgb=np.zeros((8, 8, 3), np.uint8), depth_m=np.ones((8, 8), np.float32),
                        K=np.eye(3), timestamp_ns=1, camera_frame="camera", object_id="eu_plug",
-                       T_base_camera=np.eye(4))
+                       T_base_camera=np.eye(4), joint_positions_rad=np.zeros(6))
     masks = {}
     for index in range(2):
         mask = np.zeros((8, 8), np.uint8)
@@ -319,16 +319,21 @@ def test_batch_infer_returns_score_components_and_automatic_suction_readiness(tm
     good = {"grasp_id": "top", "workspace_valid": True,
             "pregrasp_ik": {"checked": True, "reachable": True},
             "analytic_ik": {"checked": True, "reachable": True},
-            "suction_collision": {"status": "clear"}}
-    bad = {**good, "suction_collision": {"status": "unknown"}}
+            "suction_collision": {"status": "unknown"},
+            "joint_travel_score_deg": 12.0, "roll_degrees": 45}
+    screened = []
+    monkeypatch.setattr("pose6d_bridge.node.screen_suction_grasps",
+                        lambda *_args, **_kwargs: (screened.append("called") or [good], []))
     bridge = SimpleNamespace(
         store=store,
         models={"eu_plug": {"model_sha256": "hash", "annotation": annotation,
                             "suction_enabled": True, "mesh_path": mesh}},
         settings={"ws_uri": "ws://test", "connect_timeout_sec": 1, "inference_timeout_sec": 1,
                   "wapr_reliability": {"minimum_within_group": 10.0}},
-        motion_config={"enabled": True},
-        _review_grasps=lambda _obs, _T_camera_object, _annotation: [good],
+        motion_config={"enabled": True}, profile={"base_frame": "r/base_link"},
+        motion_port=SimpleNamespace(controller_joint_limits=lambda: ([-180.] * 6, [180.] * 6)),
+        analytic_ik_port=object(), ik_flange_tcp=np.eye(4),
+        suction_selection_config={"maximum_down_angle_deg": 60., "joint_travel_weights": [1.] * 6},
         _has_reviewable_suction=PoseBridge._has_reviewable_suction,
     )
 
@@ -341,9 +346,18 @@ def test_batch_infer_returns_score_components_and_automatic_suction_readiness(tm
     assert first["pose_reliable"] is True and first["reliability_threshold"] == 10.0
     assert first["suction_candidate_ready"] is True
     assert first["suction_ready"] is True and first["suction_grasp_id"] == "top"
+    assert first["selection_status"] == "eligible"
+    assert first["suction_collision_status"] == "unknown"
+    assert np.asarray(first["T_camera_object"]).shape == (4, 4)
+    from pose6d.continuous import MissedTargetCooldown
+    eligible, cooled = MissedTargetCooldown().filter_batch([first, second], np.eye(4), cycle=1)
+    assert len(eligible) == 1 and eligible[0]["instance_id"] == first["instance_id"]
+    assert cooled == 0
     assert second["within_group"] == pytest.approx(9.9)
     assert second["pose_reliable"] is False
     assert second["suction_ready"] is False
+    assert second["selection_status"] == "deprecated"
+    assert screened == ["called"]
 
     screening_status["value"] = "insufficient_evidence"
     warning_result = PoseBridge.batch_infer(bridge, {"observation_id": oid, "object_id": "eu_plug"})
@@ -352,9 +366,8 @@ def test_batch_infer_returns_score_components_and_automatic_suction_readiness(tm
     assert warning_first["suction_ready"] is True
     assert warning_first["screening_note"] == "screening 仅供诊断，不阻断持续吸取"
 
-    _obs, low_item, low_pose = store.select_batch_result(oid, f"{oid}:1")
-    assert low_item["pose_reliable"] is False
-    assert low_pose["pose_reliable"] is False
+    with pytest.raises(ValueError, match="deprecated"):
+        store.select_batch_result(oid, f"{oid}:1")
 
 
 def test_oversized_web_event_returns_correlated_error():

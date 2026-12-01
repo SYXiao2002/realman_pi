@@ -330,6 +330,7 @@ def test_batch_candidate_filter_treats_screening_as_diagnostic_and_skips_cooldow
     pose = lambda x: [[1, 0, 0, x], [0, 1, 0, 0], [0, 0, 1, .2], [0, 0, 0, 1]]
     row = lambda iid, x, screen="pass_screening": {
         "instance_id": iid, "status": "ok", "pose_reliable": True, "suction_ready": True,
+        "selection_status": "eligible",
         "screening_status": screen, "suction_grasp_id": "top", "T_camera_object": pose(x),
     }
 

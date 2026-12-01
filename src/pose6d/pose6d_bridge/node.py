@@ -38,6 +38,8 @@ from pose6d.motion import MotionController, validate_config
 from pose6d.observation import ObservationStore
 from pose6d.scoring import assess_prepare_pose
 from pose6d.suction_collision import check_suction_path
+from pose6d.suction_screening import (classify_wapr_results, screen_suction_grasps,
+                                      validate_suction_selection_config)
 from .motion_ros import MotionRosPort
 from .native_ik import NativeIkSdkPort, tcp_targets
 
@@ -107,6 +109,8 @@ class PoseBridge(Node):
                 or not math.isfinite(minimum_within_group) or minimum_within_group < 0):
             raise ValueError("wapr_reliability.minimum_within_group must be finite and non-negative")
         self.wapr_minimum_within_group = float(minimum_within_group)
+        self.suction_selection_config = validate_suction_selection_config(
+            self.settings.get("suction_selection", {}))
         configured_models = self.settings.get("models")
         if configured_models is None:
             configured_models = {self.settings["object_id"]: {
@@ -1195,16 +1199,16 @@ class PoseBridge(Node):
 
     @staticmethod
     def _has_reviewable_suction(grasp):
-        """A green batch row needs executable endpoints, workspace and a clear corridor."""
+        """A batch candidate needs both executable endpoints and no confirmed collision."""
         return (grasp.get("workspace_valid") is True
                 and grasp.get("analytic_ik", {}).get("checked") is True
                 and grasp.get("analytic_ik", {}).get("reachable") is True
                 and grasp.get("pregrasp_ik", {}).get("checked") is True
                 and grasp.get("pregrasp_ik", {}).get("reachable") is True
-                and grasp.get("suction_collision", {}).get("status") == "clear")
+                and grasp.get("suction_collision", {}).get("status") in ("clear", "unknown"))
 
     def _pose_review_result(self, oid, object_id, model, algorithm, result,
-                            algorithm_round_trip_ms, client=None):
+                            algorithm_round_trip_ms, client=None, reviewed_grasps=None):
         algorithms = getattr(self, "algorithms", {"foundationpose": {"label": "FoundationPose"}})
         obs = self.store.get(oid)
         T_camera_object = np.asarray(result["T_camera_object"])
@@ -1226,7 +1230,8 @@ class PoseBridge(Node):
         if type(lift_height) not in (int, float) or not math.isfinite(lift_height) or lift_height <= 0:
             lift_height = .05
         place_joints = self.motion_config.get("place_joint_degrees", [])
-        grasps = self._review_grasps(obs, T_camera_object, annotation)
+        grasps = (list(reviewed_grasps) if reviewed_grasps is not None
+                  else self._review_grasps(obs, T_camera_object, annotation))
         pose_reliable = result.get("pose_reliable")
         if pose_reliable is False:
             # A low-confidence WAPR batch pose downgrades every suction method,
@@ -1298,7 +1303,8 @@ class PoseBridge(Node):
             raise ValueError("unknown 6D OBJ model selection")
         timings = item.get("timings") or {}
         return self._pose_review_result(oid, object_id, model, "wapr", result,
-                                        float(timings.get("round_trip_ms", 0.0)), client)
+                                        float(timings.get("round_trip_ms", 0.0)), client,
+                                        reviewed_grasps=item.get("_screened_grasps", []))
 
     def cloud(self, obs):
         stride = int(self.settings["cloud_stride"])
@@ -1360,12 +1366,34 @@ class PoseBridge(Node):
         timings["round_trip_ms"] = round_trip_ms
         timings["instance_count"] = instance_count
 
-        # Build per-instance output
-        results_out = []
+        reliability = self.settings.get("wapr_reliability", {})
+        threshold = getattr(self, "wapr_minimum_within_group",
+                            reliability.get("minimum_within_group", 10.0))
+        classified_items = classify_wapr_results(result.get("results", []), threshold)
+        # Fetch live controller soft limits only when at least one pose survives
+        # the first gate. IK must not fall back to offline SDK default limits.
         annotation = model_entry.get("annotation") if isinstance(model_entry, dict) else getattr(self, "annotation", None)
         suction_enabled = (model_entry.get("suction_enabled", True)
                            if isinstance(model_entry, dict) else True)
-        for item in result.get("results", []):
+        joint_reference = obs.get("joint_positions_rad")
+        joint_limits = None
+        joint_limit_error = None
+        may_screen = (annotation is not None and suction_enabled
+                      and self.motion_config.get("enabled") is True
+                      and any(item.get("status") == "ok" and item.get("pose_reliable") is True
+                              for item in classified_items))
+        if may_screen:
+            try:
+                if joint_reference is None:
+                    raise ValueError("capture-time joint reference is unavailable")
+                joint_limits = self.motion_port.controller_joint_limits()
+            except Exception as exc:
+                joint_limit_error = str(exc)
+
+        # Build per-instance output. Reliability is the first gate: deprecated
+        # poses do not trigger annotation, collision, or SDK IK work.
+        results_out = []
+        for item in classified_items:
             entry = {"instance_id": item["instance_id"], "status": item["status"],
                      "request_id": item.get("request_id"),
                      "history_id": item.get("history_id"),
@@ -1376,38 +1404,77 @@ class PoseBridge(Node):
                 entry["score"] = item["score"]
                 entry["within_group"] = item["within_group"]
                 entry["between_group"] = item["between_group"]
-                reliability = self.settings.get("wapr_reliability", {})
-                threshold = getattr(self, "wapr_minimum_within_group",
-                                    reliability.get("minimum_within_group", 10.0))
-                pose_reliable = item["within_group"] >= threshold
+                pose_reliable = item["pose_reliable"]
                 entry["pose_reliable"] = pose_reliable
-                entry["reliability_threshold"] = threshold
+                entry["reliability_threshold"] = item["reliability_threshold"]
+                # The continuous runner needs the object pose to transform it
+                # into BASE for cooldown matching. Keep this wire field even
+                # though pose_camera_object is the internal WAPR name.
                 entry["T_camera_object"] = item["pose_camera_object"]
                 entry["pose_camera_object"] = item["pose_camera_object"]
                 entry["screening"] = item.get("screening") or {}
                 entry["screening_status"] = entry["screening"].get("status")
-                checks = (self._review_grasps(obs, np.asarray(item["pose_camera_object"]), annotation)
-                          if annotation is not None and suction_enabled else [])
-                ready = next((grasp for grasp in checks if self._has_reviewable_suction(grasp)), None)
-                entry["suction_candidate_ready"] = self.motion_config.get("enabled") is True and ready is not None
-                entry["suction_ready"] = entry["suction_candidate_ready"] and pose_reliable
-                if ready is not None:
-                    entry["suction_grasp_id"] = ready["grasp_id"]
-                if entry["suction_candidate_ready"] and not pose_reliable:
-                    entry["suction_block_reason"] = "WAPR pose reliability 未达到阈值"
-                elif not entry["suction_candidate_ready"]:
-                    entry["suction_block_reason"] = "没有通过 IK、工作区和吸取通道检查的候选"
+                entry["suction_candidate_ready"] = False
+                entry["suction_ready"] = False
+                entry["_screened_grasps"] = []
+                if not pose_reliable:
+                    entry["selection_status"] = "deprecated"
+                    entry["selection_reason"] = item.get("selection_reason", "WITHIN_GROUP_BELOW_THRESHOLD")
+                    entry["suction_block_reason"] = "WAPR 位姿低于可靠性阈值，已淘汰"
+                elif not may_screen:
+                    entry["selection_status"] = "unavailable"
+                    entry["selection_reason"] = ("SUCTION_ANNOTATION_UNAVAILABLE" if annotation is None or not suction_enabled
+                                                  else "SUCTION_MOTION_DISABLED")
+                    entry["suction_block_reason"] = "吸盘标注或运动配置不可用"
+                elif joint_limits is None:
+                    entry["selection_status"] = "unavailable"
+                    entry["selection_reason"] = "CONTROLLER_SOFT_LIMITS_UNAVAILABLE"
+                    entry["suction_block_reason"] = joint_limit_error or "控制器软限位不可用"
+                else:
+                    joint_reference_degrees = np.rad2deg(joint_reference).tolist()
+                    selection_config = getattr(self, "suction_selection_config", None)
+                    if selection_config is None:
+                        selection_config = validate_suction_selection_config(
+                            self.settings.get("suction_selection", {}))
+                    checks, discarded = screen_suction_grasps(
+                        obs, np.asarray(item["pose_camera_object"]), annotation,
+                        motion_config=self.motion_config, suction=self.settings["suction"],
+                        collision_config=self.settings.get("suction_collision"),
+                        ik_port=self.analytic_ik_port, T_flange_tcp=self.ik_flange_tcp,
+                        joint_reference_degrees=joint_reference_degrees,
+                        joint_limits_degrees=joint_limits,
+                        selection_config=selection_config,
+                        base_frame=self.profile["base_frame"])
+                    checks = [grasp for grasp in checks if self._has_reviewable_suction(grasp)]
+                    entry["_screened_grasps"] = checks
+                    entry["suction_screening_rejections"] = discarded
+                    ready = min(checks, key=lambda grasp: grasp["joint_travel_score_deg"], default=None)
+                    entry["suction_candidate_ready"] = ready is not None
+                    entry["suction_ready"] = ready is not None
+                    if ready is not None:
+                        entry["selection_status"] = "eligible"
+                        entry["suction_grasp_id"] = ready["grasp_id"]
+                        entry["suction_roll_degrees"] = ready["roll_degrees"]
+                        entry["suction_joint_travel_score_deg"] = ready["joint_travel_score_deg"]
+                        entry["suction_collision_status"] = ready["suction_collision"]["status"]
+                        entry["suction_collision_reason"] = ready["suction_collision"].get("reason")
+                    else:
+                        entry["selection_status"] = "no_candidate"
+                        entry["selection_reason"] = "NO_REACHABLE_SUCTION_CANDIDATE"
+                        entry["suction_block_reason"] = "无同时满足筛选、接触位 IK 和准备位 IK 的候选"
                 if entry["screening_status"] != "pass_screening":
                     entry["screening_note"] = "screening 仅供诊断，不阻断持续吸取"
             else:
                 entry["reason"] = item.get("reason", "unknown")
                 entry["suction_candidate_ready"] = False
                 entry["suction_ready"] = False
+                entry["selection_status"] = "failed"
             results_out.append(entry)
         result["results"] = results_out
         self.store.accept_batch_result(generation, request, result)
         for item in results_out:
             item.pop("pose_camera_object", None)
+            item.pop("_screened_grasps", None)
         return {"type": "pose6d_batch_result", "observation_id": oid,
                 "object_id": object_id, "instance_count": instance_count,
                 "results": results_out, "timings": timings}

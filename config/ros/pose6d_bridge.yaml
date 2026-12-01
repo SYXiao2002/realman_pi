@@ -29,6 +29,10 @@ algorithms:
 wapr_reliability:
   minimum_within_group: 10.0 # Batch pose below this score is low-confidence; all suction modes inherit that status.
 
+suction_selection:
+  maximum_down_angle_deg: 40.0
+  joint_travel_weights: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
 # The continuous runner randomly chooses among safe WAPR batch candidates.
 # A confirmed miss cools the same BASE-frame object position for a few fresh
 # observations so another nearby item can be attempted first.
@@ -110,7 +114,7 @@ motion:
   timeout_sec: 10
   position_tolerance_m: 0.002
   lift_position_tolerance_m: 0.02  # vertical lift terminal readback only; keep contact/prepare at 2 mm
-  angular_tolerance_rad: 0.1
+  angular_tolerance_rad: 0.4
   joint_tolerance_deg: 0.25
   workspace_m:  [[-0.498187, -0.252385, -0.15], [0.167103, 0.213348, 0.359098]]
   cartesian_sample_step_m: 0.005

@@ -43,6 +43,7 @@ class MissedTargetCooldown:
         eligible, cooled = [], 0
         for item in results:
             if (item.get("status") != "ok" or item.get("pose_reliable") is not True
+                    or item.get("selection_status") != "eligible"
                     or item.get("suction_ready") is not True
                     or not isinstance(item.get("suction_grasp_id"), str)
                     or not item["suction_grasp_id"]):
