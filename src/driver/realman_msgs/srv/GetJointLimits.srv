@@ -1,0 +1,6 @@
+---
+bool success
+int32 api2_status
+float64[6] minimum_joint_degrees
+float64[6] maximum_joint_degrees
+string message

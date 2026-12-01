@@ -419,6 +419,20 @@ def test_coordinate_service_contracts_are_exact():
     )
 
     _assert_interface_contract(
+        ROOT / "srv/GetJointLimits.srv",
+        [
+            [],
+            [
+                "bool success",
+                "int32 api2_status",
+                "float64[6] minimum_joint_degrees",
+                "float64[6] maximum_joint_degrees",
+                "string message",
+            ],
+        ],
+    )
+
+    _assert_interface_contract(
         ROOT / "srv/ForwardKinematics.srv",
         [
             [

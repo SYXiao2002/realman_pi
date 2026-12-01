@@ -19,6 +19,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/SelectFrame.srv"
   "srv/VerifyCoordinates.srv"
   "srv/GetCurrentPose.srv"
+  "srv/GetJointLimits.srv"
   "srv/ForwardKinematics.srv"
   "srv/SolveIk.srv"
   "srv/RecoverMotion.srv"
