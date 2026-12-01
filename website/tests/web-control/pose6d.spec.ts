@@ -224,7 +224,9 @@ test("selecting a WAPR batch row loads that instance into the 6D suction review"
     results: [0, 1, 2].map((index) => ({ instance_id: `obs-batch:${index}`, status: "ok", score: .4 + index * .1,
       within_group: index === 0 ? 10.0 : 9.9, between_group: 15 + index,
       suction_candidate_ready: index !== 1, suction_ready: index !== 1,
+      selection_status: index === 1 ? "deprecated" : "eligible",
       suction_grasp_id: index !== 1 ? "top" : undefined,
+      suction_collision_status: index === 2 ? "unknown" : "clear", suction_roll_degrees: 90,
       screening_status: index === 2 ? "insufficient_evidence" : "pass_screening",
       suction_block_reason: index === 2 ? "WAPR screening 未通过：insufficient_evidence" : undefined,
       pose_reliable: index !== 1, reliability_threshold: 10,
@@ -244,15 +246,17 @@ test("selecting a WAPR batch row loads that instance into the 6D suction review"
   const idColor = await readyRow.locator(".pose-instance-id").evaluate((element) => getComputedStyle(element).color);
   expect(idColor).toBe("rgb(22, 101, 52)");
   const lowConfidenceRow = page.locator('#batch-results button[data-instance-id="obs-batch:1"]');
+  await expect(lowConfidenceRow).toBeDisabled();
   await expect(lowConfidenceRow).toHaveAttribute("data-suction-ready", "false");
   await expect(lowConfidenceRow).toHaveAttribute("data-pose-reliable", "false");
-  await expect(lowConfidenceRow).toContainText("6D低可靠，吸取方式不可靠");
+  await expect(lowConfidenceRow).toContainText("已淘汰：within_group < 10.000");
   const lowIdColor = await lowConfidenceRow.locator(".pose-instance-id").evaluate((element) => getComputedStyle(element).color);
   expect(lowIdColor).toBe("rgb(123, 133, 130)");
   const screeningRow = page.locator('#batch-results button[data-instance-id="obs-batch:2"]');
   await expect(screeningRow).toHaveAttribute("data-suction-candidate-ready", "true");
   await expect(screeningRow).toHaveAttribute("data-suction-ready", "true");
   await expect(screeningRow).toContainText("吸取可用");
+  await expect(screeningRow).toContainText("通道未知（已标记）");
   await expect(screeningRow).toContainText("screening insufficient_evidence（仅诊断）");
   await expect(page.locator("#batch-overlay")).toHaveCount(0);
 
@@ -285,29 +289,6 @@ test("selecting a WAPR batch row loads that instance into the 6D suction review"
   await expect(page.locator("#history-result")).toHaveAttribute("href", "/6d_pose_history/701/");
   await expect(page.locator('#batch-results button[data-instance-id="obs-batch:0"]')).toHaveAttribute("data-selected", "true");
 
-  await lowConfidenceRow.click();
-  const lowSelect = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
-  expect(lowSelect).toMatchObject({ type: "pose6d_batch_select", observation_id: "obs-batch", instance_id: "obs-batch:1" });
-  await page.evaluate(({ request, png }) => (window as any).poseSocket.emit({
-    type: "pose6d_result", request_id: request.request_id, observation_id: "obs-batch", result_id: "batch-review-low",
-    algorithm: "wapr", algorithm_label: "WAPR", score: .5, score_type: "wapr_score_6d",
-    within_group: 9.9, between_group: 16, pose_reliable: false, reliability_threshold: 10,
-    history_id: "702", archive_status: "complete", score_preview_available: true,
-    object_id: "eu_plug", suction_available: true,
-    T_camera_object: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, .2], [0, 0, 0, 1]],
-    mesh_obj: "v 0 0 0\nv .01 0 0\nv 0 .01 0\nf 1 2 3\n",
-    grasps: [{ grasp_id: "top", status: "valid", pose_reliable: false, vertical_down_angle_deg: 0,
-      workspace_valid: true, radius_m: .01, T_camera_contact: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, .2], [0, 0, 0, 1]],
-      contact_region: { radius_m: .01 }, analytic_ik: { checked: true, reachable: true },
-      pregrasp_ik: { checked: true, reachable: true }, suction_collision: { status: "clear" },
-      tcp_targets: { frame: "base", suction: { xyz_mm: [0, 0, 200], rpy_deg: [0, 0, 0] } } }],
-    screening: { status: "pass_screening", metrics: {} }, motion_ready: true, motion_reason: "review",
-    overlay: png, cloud: { xyz_m: [[0, 0, .2]], rgb: [[120, 150, 180]] },
-  }), { request: lowSelect, png });
-  await expect(page.locator("#pose-score")).toContainText("6D低可靠");
-  await expect(page.locator("#grasp option")).toContainText("6D低可靠，吸取方式不可靠");
-  const graspOptionColor = await page.locator('#grasp option[value="top"]').evaluate((element) => getComputedStyle(element).color);
-  expect(graspOptionColor).toBe("rgb(123, 133, 130)");
 });
 
 test("controller TCP selection invalidates old pose review and reports readback", async ({ page }) => {
