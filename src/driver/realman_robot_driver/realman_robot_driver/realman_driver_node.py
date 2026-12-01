@@ -27,6 +27,7 @@ from realman_msgs.msg import CartesianVelocityState
 from realman_msgs.srv import (
     ForwardKinematics,
     GetCurrentPose,
+    GetJointLimits,
     RecoverMotion,
     SelectFrame,
     SetToolPower,
@@ -437,6 +438,7 @@ class RealManDriverNode(Node):
                 self._select_work_frame,
             ),
             self.create_service(GetCurrentPose, "get_current_pose", self._get_current_pose),
+            self.create_service(GetJointLimits, "get_joint_limits", self._get_joint_limits),
             self.create_service(ForwardKinematics, "forward_kinematics", self._forward_kinematics),
             self.create_service(SolveIk, "solve_ik", self._solve_ik),
         ]
@@ -1041,6 +1043,27 @@ class RealManDriverNode(Node):
         if len(quaternion) == 4:
             response.pose_quaternion_wxyz = list(quaternion)
         response.message = message
+        return response
+
+    def _get_joint_limits(
+        self, _request: GetJointLimits.Request, response: GetJointLimits.Response
+    ) -> GetJointLimits.Response:
+        """Read the controller-configured six-joint soft limits."""
+        try:
+            status, minimum, maximum = self.adapter.joint_position_limits()
+            response.api2_status = status
+            response.success = status == 0
+            if response.success:
+                response.minimum_joint_degrees = minimum
+                response.maximum_joint_degrees = maximum
+                response.message = "controller joint soft limits read"
+            else:
+                response.message = "controller joint soft limit query failed"
+        except Exception as error:
+            self.get_logger().error(f"RealMan joint limit query failed: {error}")
+            response.success = False
+            response.api2_status = -1
+            response.message = "controller joint soft limit query failed"
         return response
 
     @staticmethod

@@ -1701,6 +1701,23 @@ def test_initial_posture_service_reports_saved_joint_angles_and_query_errors(sta
 
 
 @requires_ros_action_runtime
+def test_joint_limits_service_returns_controller_soft_limits():
+    minimum = [-170.0, -120.0, -170.0, -180.0, -120.0, -360.0]
+    maximum = [170.0, 120.0, 170.0, 180.0, 120.0, 360.0]
+    node = SimpleNamespace(adapter=SimpleNamespace(
+        joint_position_limits=lambda: (0, minimum, maximum)))
+    response = SimpleNamespace(success=False, api2_status=-1, minimum_joint_degrees=[],
+                               maximum_joint_degrees=[], message="")
+
+    result = RealManDriverNode._get_joint_limits(node, SimpleNamespace(), response)
+
+    assert result.success is True
+    assert result.api2_status == 0
+    assert result.minimum_joint_degrees == minimum
+    assert result.maximum_joint_degrees == maximum
+
+
+@requires_ros_action_runtime
 def test_controller_info_service_reports_adapter_errors_without_raising():
     def boom():
         raise RuntimeError("sdk exploded")

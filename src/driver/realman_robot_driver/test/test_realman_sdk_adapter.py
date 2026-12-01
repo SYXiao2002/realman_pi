@@ -1543,6 +1543,14 @@ class InfoRobot(FakeRobot):
         self.calls.append(("rm_get_joint_max_speed",))
         return 0, (180.0, 180.0, 225.0, 225.0, 225.0, 225.0)
 
+    def rm_get_joint_min_pos(self):
+        self.calls.append(("rm_get_joint_min_pos",))
+        return 0, (-170.0, -120.0, -170.0, -180.0, -120.0, -360.0)
+
+    def rm_get_joint_max_pos(self):
+        self.calls.append(("rm_get_joint_max_pos",))
+        return 0, (170.0, 120.0, 170.0, 180.0, 120.0, 360.0)
+
     def rm_get_joint_err_flag(self):
         self.calls.append(("rm_get_joint_err_flag",))
         raise RuntimeError("controller timeout")
@@ -1586,6 +1594,18 @@ def test_controller_info_when_disconnected_reports_not_ready(adapter):
 
     assert all(entry["status"] == -1 for entry in info.values())
     assert set(info) == set(RealManSdkAdapter.CONTROLLER_INFO_QUERIES)
+
+
+def test_joint_position_limits_reads_controller_soft_limits(adapter):
+    robot = InfoRobot()
+    adapter._robot = robot
+
+    status, minimum, maximum = adapter.joint_position_limits()
+
+    assert status == 0
+    assert minimum == [-170.0, -120.0, -170.0, -180.0, -120.0, -360.0]
+    assert maximum == [170.0, 120.0, 170.0, 180.0, 120.0, 360.0]
+    assert robot.calls == [("rm_get_joint_min_pos",), ("rm_get_joint_max_pos",)]
 
 
 def test_controller_info_in_mock_mode_makes_no_sdk_calls():

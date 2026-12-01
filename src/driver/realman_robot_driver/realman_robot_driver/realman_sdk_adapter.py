@@ -642,6 +642,31 @@ class RealManSdkAdapter:
                 info[name] = {"status": status, "value": _jsonable(value)}
         return info
 
+    def joint_position_limits(self) -> tuple[int, list[float], list[float]]:
+        """Read configured controller soft joint limits in degrees."""
+        minimum_result = self._query(
+            "rm_get_joint_min_pos", "SDK joint minimum limit query failed"
+        )
+        maximum_result = self._query(
+            "rm_get_joint_max_pos", "SDK joint maximum limit query failed"
+        )
+        try:
+            minimum_status, minimum_values = _unpack_result(minimum_result)
+            maximum_status, maximum_values = _unpack_result(maximum_result)
+            if minimum_status != 0:
+                return minimum_status, [], []
+            if maximum_status != 0:
+                return maximum_status, [], []
+            minimum = [float(value) for value in minimum_values]
+            maximum = [float(value) for value in maximum_values]
+            if (len(minimum) != 6 or len(maximum) != 6
+                    or not all(math.isfinite(value) for value in minimum + maximum)
+                    or any(low >= high for low, high in zip(minimum, maximum))):
+                raise ValueError("controller returned invalid six-joint position limits")
+            return 0, minimum, maximum
+        except (TypeError, ValueError, OverflowError):
+            return -1, [], []
+
     def forward_kinematics(self, joint_degrees: list[float]) -> tuple[int, list[float]]:
         """Return the SDK FK pose as ``[x,y,z,rx,ry,rz]`` in m/rad."""
         with self._lock:
