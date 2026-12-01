@@ -462,7 +462,8 @@ function update() {
     button.disabled = !item || item.status !== "ok" || Number(item.valid_depth_pixels) < 4 || !!pending || !!motionSession || continuousLocked;
   }
   for (const button of Array.from(el("batch-results").querySelectorAll<HTMLButtonElement>("button[data-instance-id]"))) {
-    button.disabled = button.dataset.status !== "ok" || !!pending || !!motionPending || !!motionSession || continuousLocked;
+    button.disabled = button.dataset.status !== "ok" || button.dataset.selectionStatus === "deprecated"
+      || !!pending || !!motionPending || !!motionSession || continuousLocked;
   }
 }
 function applyMotion(msg: Message) {
@@ -717,6 +718,7 @@ function connect() {
         btn.className = "pose-instance";
         btn.dataset.instanceId = item.instance_id;
         btn.dataset.status = item.status;
+        btn.dataset.selectionStatus = String(item.selection_status || "");
         btn.dataset.selected = String(item.instance_id === selectedInstance);
         btn.dataset.suctionReady = String(item.suction_ready === true);
         btn.dataset.suctionCandidateReady = String(item.suction_candidate_ready === true);
@@ -734,10 +736,17 @@ function connect() {
           const score = document.createElement("span");
           score.textContent = ` · score_6d ${format(item.score, 4)} · within_group ${format(item.within_group, 3)} · between_group ${format(item.between_group, 3)}`;
           btn.append(score);
-          if (item.suction_ready === true) {
+          if (item.selection_status === "deprecated") {
+            const deprecated = document.createElement("span");
+            deprecated.className = "pose-instance-unreliable";
+            deprecated.textContent = ` · 已淘汰：within_group < ${Number(item.reliability_threshold).toFixed(3)}，不进入吸取筛选`;
+            btn.append(deprecated);
+          } else if (item.suction_ready === true) {
             const ready = document.createElement("span");
             ready.className = "pose-instance-ready";
-            ready.textContent = " · 吸取可用";
+            ready.textContent = item.suction_collision_status === "unknown"
+              ? ` · 吸取可用 · 通道未知（已标记） · roll ${Number(item.suction_roll_degrees).toFixed(0)}°`
+              : ` · 吸取可用 · roll ${Number(item.suction_roll_degrees).toFixed(0)}°`;
             btn.append(ready);
             if (item.screening_status !== "pass_screening") {
               const screening = document.createElement("span");
@@ -755,6 +764,11 @@ function connect() {
             screening.className = "pose-instance-screening-warning";
             screening.textContent = " · 吸取候选暂不可执行";
             btn.append(screening);
+          } else if (item.selection_status === "no_candidate" || item.selection_status === "unavailable") {
+            const rejected = document.createElement("span");
+            rejected.className = "pose-instance-screening-warning";
+            rejected.textContent = ` · 无可用吸取候选：${item.suction_block_reason || item.selection_reason || "筛选未通过"}`;
+            btn.append(rejected);
           }
           if (item.score_preview_available === true && item.archive_status === "complete"
               && typeof item.history_id === "string" && /^\d+$/.test(item.history_id)) {
@@ -768,13 +782,14 @@ function connect() {
         } else {
           btn.append(document.createTextNode(` · 失败: ${item.reason || "unknown"}`));
         }
+        btn.disabled = item.status !== "ok" || item.selection_status === "deprecated";
         btn.title = item.pose_reliable === false
-          ? `${item.instance_id} · within_group ${item.within_group} 低于可靠性阈值 ${item.reliability_threshold}：6D 位姿和所有吸取方式均按低可靠处理 · 点击加载并审阅`
+          ? `${item.instance_id} · within_group ${item.within_group} 低于可靠性阈值 ${item.reliability_threshold}：位姿已淘汰，不参与后续吸取筛选`
           : item.suction_ready === true
-          ? `${item.instance_id} · ${item.suction_grasp_id || "存在可用吸取方式"}：位姿可靠、准备位和吸取位有解、workspace 通过、吸取路径 clear · 自动模式可选${item.screening_status && item.screening_status !== "pass_screening" ? ` · screening=${item.screening_status}（仅诊断）` : ""}`
+          ? `${item.instance_id} · ${item.suction_grasp_id || "存在可用吸取方式"}：接触位和准备位 IK 可达、workspace 通过、吸取通道 ${item.suction_collision_status || "unknown"}、roll=${item.suction_roll_degrees}° · 自动模式可选${item.screening_status && item.screening_status !== "pass_screening" ? ` · screening=${item.screening_status}（仅诊断）` : ""}`
           : `${item.instance_id} · 点击加载该 WAPR 位姿并审阅吸取方式`;
         btn.onclick = () => {
-          if (item.status !== "ok") return;
+          if (item.status !== "ok" || item.selection_status === "deprecated") return;
           selectedInstance = item.instance_id; mask = ""; maskPreview = "";
           clearReview();
           for (const row of Array.from(el("instance-list").querySelectorAll<HTMLButtonElement>("button[data-instance-id]"))) {
