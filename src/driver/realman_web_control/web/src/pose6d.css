@@ -37,6 +37,7 @@
 .pose-side p { overflow-wrap: anywhere; line-height: 1.5; }
 .pose-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .pose-controls .wide { grid-column: 1 / -1; }
+.motion-session-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0 0 12px; }
 .pose-controls .step-buttons { display: flex; gap: 8px; }
 .pose-controls .step-buttons button { width: 44px; height: 36px; font-size: 20px; }
 .tool-power-control { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; padding: 9px 0 12px; border-bottom: 1px solid #d5ddda; }
