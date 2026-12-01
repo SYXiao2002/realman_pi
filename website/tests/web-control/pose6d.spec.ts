@@ -23,6 +23,38 @@ async function completeSegment(page: any, observationId: string) {
   return request;
 }
 
+test("motion panel separates stopping motion from closing an idle session", async ({ page }) => {
+  await page.goto("6d_pose.html");
+  await expect(page.locator("#stop-motion")).toBeVisible();
+  await expect(page.locator("#close-motion")).toBeVisible();
+  await expect(page.locator("#close-motion")).toBeDisabled();
+
+  await page.evaluate(() => (window as any).poseSocket.emit({
+    type: "pose6d_motion", session_id: "session-close", state: "ready",
+    busy: false, lease_retained: true,
+  }));
+  await expect(page.locator("#stop-motion")).toBeDisabled();
+  await expect(page.locator("#close-motion")).toBeEnabled();
+  await page.locator("#close-motion").click();
+  const close = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
+  expect(close).toMatchObject({ type: "pose6d_close", session_id: "session-close" });
+  await expect(page.locator("#close-motion")).toBeDisabled();
+
+  await page.evaluate((request) => (window as any).poseSocket.emit({
+    type: "pose6d_motion", request_id: request.request_id, state: "review",
+    busy: false, session_id: "", lease_retained: false,
+  }), close);
+  await page.evaluate(() => (window as any).poseSocket.emit({
+    type: "pose6d_motion", session_id: "session-running", state: "returning_home",
+    busy: true, lease_retained: true,
+  }));
+  await expect(page.locator("#stop-motion")).toBeEnabled();
+  await expect(page.locator("#close-motion")).toBeDisabled();
+  await page.locator("#stop-motion").click();
+  const stop = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
+  expect(stop).toMatchObject({ type: "pose6d_stop", session_id: "session-running" });
+});
+
 test("continuous suction uses the selected WAPR OBJ and streams fresh frames", async ({ page }) => {
   await page.goto("6d_pose.html");
   await page.evaluate(() => (window as any).poseSocket.emit({
