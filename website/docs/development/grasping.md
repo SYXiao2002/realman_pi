@@ -18,17 +18,21 @@ ROS 包 `pose6d_bridge` 和 `/6d_pose.html` 实现采集、冻结观测、下载
 
 每次 6D 解算完成，bridge 按物体位姿和吸盘接触标注生成各吸取方式，再以 `T_contact_tcp` 和 `-motion.contact_offset_m` 计算最终吸取 TCP。它使用冻结的 `T_base_camera` 将 TCP 转到当前机械臂自身的 BASE，再在本进程直接调用官方 `rm_algo_inverse_kinematics_all(NULL, params)`。工具变换使用 `realman_coordinates.yaml` 中当前运动工具的法兰→TCP 配置；bridge 先从目标 TCP 位姿移除该工具变换，得到 BASE 下的法兰目标。此检查不连接控制器，也不执行运动。
 
+WAPR 持续吸取使用独立的 ROS-free `pose6d.suction_screening` 筛选层；bridge 只编排算法结果、冻结观测、配置、控制器限位和 SDK adapter。顺序为：先按 `wapr_reliability.minimum_within_group` 分类，低于阈值的结果标成 `selection_status=deprecated` 并跳过所有吸盘检查；再对非 deprecated 接触标注依次检查向下偏角、准备位 workspace 和深度通道。角度上限由 `suction_selection.maximum_down_angle_deg` 配置，默认 60°；超过上限或准备位 workspace 未通过直接淘汰，明确碰撞直接淘汰，深度 `unknown` 保留并标记。
+
+通过这些门槛后，每个接触标注生成绕吸盘接触系局部 Z（吸盘法线）的 0°、45°……315° 八个姿态。每个 roll 的接触 TCP 和准备位 TCP 都必须有 SDK 可达解。bridge 通过 `/<arm>/get_joint_limits` 只读服务获取控制器配置的六轴软限位，将其设置到离线算法 SDK，并在接受分支前再与读回的限位范围核对；无法取得限位时，该批结果不具备持续吸取资格。SDK 的 `rm_algo_ikine_select_ik_solve` 使用 `suction_selection.joint_travel_weights`（默认六轴均为 1）挑选准备位解，再按当前冻结关节到准备位解的加权绝对行程选 roll。接触位的 IK 也使用同一限位和权重，但只作为可达性门槛。最终选中的 roll 和碰撞状态会随 WAPR 批量结果缓存，点选时复用，不重新做筛选。
+
 bridge 启动时通过官方 Python SDK 初始化 RM65 标准型的离线算法参数，设置零安装角和 identity BASE/work/tool 坐标系；不创建机械臂句柄。输入位姿平移单位为米、欧拉角为弧度；捕获时冻结的六轴关节角作为 `q_in` 参考，单位转成度。每个吸取候选分别检查 `pregrasp` TCP 和最终吸取 TCP，SDK 每次返回至多 8 个分支；bridge 会逐一调用官方关节位置限位检查，只把限位内分支计入 `valid_solution_count`。全解接口返回分支数本身不代表有可执行分支；若所有分支都超软限位，页面会标明原因，准备位或自动吸取动作会在发运动前立即拒绝。
 
 结果的每个 `grasps[]` 携带 `pregrasp_ik` 和最终吸取位 `analytic_ik` 两份状态，字段均为 `{checked, reachable, valid_solution_count, reason}`。两处都有至少一个限位内分支时页面显示“有解”；限位外分支不再误报为可达。此离线检查仍不验证 MOVEJ_P 的完整轨迹、障碍物或关节连续性。吸取位/准备位的 `tcp_targets` 同时包含后端算好的 frame、XYZ 毫米值和 RPY 度值，前端仅格式化展示，选择吸取方式不会发起 IK 请求或运动。
 
 至少一个限位内解析 IK 分支是准备位和自动吸取动作的前置条件。它只证明目标端点存在关节解，不代表 MOVEJ_P 实际路径、接近/提升路径、障碍物或关节连续性已验证；当前 SDK 算法参数配置为 RM65 标准型，需与现场机器人和坐标配置一致。
 
-确认 `analytic_ik.checked=true` 且 `reachable=true` 后，bridge 调用 `pose6d.suction_collision.check_suction_path()` 检查法向吸取走廊；无解析 IK 或 IK 未完成时直接返回 `skipped`，不处理深度。包络为从标注接触点沿朝外法向的 **10–40 mm 区间**，即长度 30 mm 的圆柱，两端包含在内；起止距离取 `pose6d_bridge.yaml` 的 `suction_collision.start_distance_m/end_distance_m`，直径复用当前工具的 `suction.cup_diameter_m`（当前 10 mm）。它独立于 `motion.prepare_distance_m`，不额外叠加吸盘本体长度、接杆或半径膨胀，也不扩展到负距离接触压入段。
+`pose6d.suction_collision.check_suction_path()` 检查法向吸取走廊。WAPR 筛选在 IK 前调用它；几何判断不依赖 IK。单帧手动审阅沿用已确认解析 IK 后调用的方式。包络为从标注接触点沿朝外法向的 **10–40 mm 区间**，即长度 30 mm 的圆柱，两端包含在内；起止距离取 `pose6d_bridge.yaml` 的 `suction_collision.start_distance_m/end_distance_m`，直径复用当前工具的 `suction.cup_diameter_m`（当前 10 mm）。它独立于 `motion.prepare_distance_m`，不额外叠加吸盘本体长度、接杆或半径膨胀，也不扩展到负距离接触压入段。
 
 检测将圆柱包围盒投影到冻结深度图，只对局部区域的原始分辨率深度反投影并连续判断点是否位于圆柱内；不使用网页降采样点云，不逐点采样运动路径，不增加 GPU 或 ROS 点云调用。**碰撞判断完全不读取 Mask，也不按目标身份排除点**：目标自身、其他物体和箱壁在 10–40 mm 区间内都参与检测；距接触点不足 10 mm 的部分通过几何起点排除。因此 Mask 缺失、漏分或误分不会直接改变本次碰撞结果；用于 FoundationPose 的 Mask 仍会影响上游位姿估计。碰撞像素的 8 邻域连通区域达到 `minimum_cluster_pixels` 时返回 `collision`，减少孤立噪声误报。旧的 `length_m/contact_tolerance_m` 配置已由起止距离替代。
 
-结果附在 `grasps[].suction_collision`，状态为 `collision`、`clear`、`unknown` 或 `skipped`。页面下拉框、提示及所选 TCP 面板显示“吸取路径上有物体”“吸取路径未发现物体”“吸取路径无法判断”或“吸取路径未检查”，前端只展示后端判定。碰撞标记仍仅供复核；限位内 IK 是准备位与自动吸取的执行前置条件。工作区和原有人工复核门禁继续生效。
+结果附在 `grasps[].suction_collision`，状态为 `collision`、`clear`、`unknown` 或 `skipped`。页面下拉框、提示及所选 TCP 面板显示“吸取路径上有物体”“吸取路径未发现物体”“吸取路径无法判断”或“吸取路径未检查”，前端只展示后端判定。单帧手动审阅仍把碰撞标记作为复核信息；WAPR 持续吸取只淘汰明确 `collision`，`unknown` 保留但在候选行明确标记。工作区、IK 和原有人工复核门禁继续生效。
 
 无碰撞命中时，检测还计算穿过这段 30 mm 圆柱的相机射线与其远边界：深度测量位于远边界之后（允许独立的 `depth_tolerance_m`，当前 2 mm），才算获得对应方向的可见证据。覆盖比例低于 `minimum_observed_fraction`、走廊出画面/在相机后方、ROI 超过 `maximum_roi_pixels` 或输入无效时返回 `unknown`；不会将深度缺失或前景遮挡直接视为畅通。此结果仅描述冻结观测中这段圆柱走廊，不包含接触点外最初 10 mm、当前位到准备位、提升、回程、全臂或遮挡后实体的碰撞判断。`elapsed_ms` 记录每个已检查候选的后端耗时；`collision_pixels` 为命中总数，不再提供依赖 Mask 的目标/环境分类计数。
 
