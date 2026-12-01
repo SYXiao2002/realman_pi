@@ -100,3 +100,18 @@ def angle_to_vertical_down_degrees(T_base_pose):
     cosine = float(np.clip(np.dot(approach, [0.0, 0.0, -1.0]), -1.0, 1.0))
     return math.degrees(math.acos(cosine))
 
+
+def tcp_targets(T_base_camera, suction_tcp, prepare_tcp, base_frame):
+    """Return operator-facing target coordinates in mm/degrees."""
+    base = rigid(T_base_camera) if T_base_camera is not None else np.eye(4)
+
+    def display(value):
+        if value is None:
+            return None
+        pose = matrix_to_xyzrpy(base @ rigid(value))
+        return {"xyz_mm": (np.asarray(pose[:3]) * 1000).tolist(),
+                "rpy_deg": np.rad2deg(pose[3:]).tolist()}
+
+    return {"frame": base_frame if T_base_camera is not None else "相机",
+            "suction": display(suction_tcp), "prepare": display(prepare_tcp)}
+

@@ -143,9 +143,15 @@ def _evaluate(obs, contact, suction, config):
     return {**result, "status": "clear", "reason": None}
 
 
-def check_suction_path(obs, contact, analytic_ik, suction, config=None):
-    """Check only candidates with confirmed analytic IK; always return JSON data."""
-    if analytic_ik.get("checked") is not True or analytic_ik.get("reachable") is not True:
+def check_suction_path(obs, contact, analytic_ik=None, suction=None, config=None):
+    """Check the depth corridor, optionally retaining the legacy IK gate.
+
+    The geometric test itself does not require IK. Screening pipelines that
+    evaluate scene evidence before IK may omit ``analytic_ik``; legacy callers
+    can still provide an IK result to skip candidates already known unreachable.
+    """
+    if (analytic_ik is not None
+            and (analytic_ik.get("checked") is not True or analytic_ik.get("reachable") is not True)):
         return {"status": "skipped", "reason": "NO_CONFIRMED_ANALYTIC_IK", "elapsed_ms": 0.0}
     started = time.perf_counter_ns()
     try:
