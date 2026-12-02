@@ -29,6 +29,10 @@ _rm65_load_project_env() {
 
 _rm65_load_project_env
 
+# Host ROS commands use the same participant profile as host cameras; Compose
+# supplies its own absolute path inside the read-only config mount.
+export FASTRTPS_DEFAULT_PROFILES_FILE="$RM65_PROJECT_ROOT/config/dds/fastdds_udp.xml"
+
 _rm65_require_command() {
   emulate -L zsh
   local command_name="$1"

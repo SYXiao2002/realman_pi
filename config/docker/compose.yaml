@@ -34,9 +34,13 @@ x-realman-common: &realman-common
     ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
     ROS_LOCALHOST_ONLY: ${ROS_LOCALHOST_ONLY:-0}
     # The host Orbbec overlay and the container can carry different Fast DDS
-    # patch versions. Force UDP so image data does not select an incompatible
-    # same-host shared-memory transport after discovery succeeds.
+    # patch versions. Retain the UDP environment default for compatibility;
+    # the XML below explicitly selects UDP and disables built-in transports.
     FASTDDS_BUILTIN_TRANSPORTS: ${FASTDDS_BUILTIN_TRANSPORTS:-UDPv4}
+    # Humble / Fast DDS 2.6 uses the FASTRTPS spelling. Explicit UDP sockets
+    # request 8 MiB; apply config/sysctl/90-realman-dds.conf on the host first.
+    # Environment changes require `compose up -d` (restart keeps old env).
+    FASTRTPS_DEFAULT_PROFILES_FILE: /opt/rm65_ws/config/dds/fastdds_udp.xml
     REALMAN_CONFIG_ROOT: /opt/rm65_ws/config
     REALMAN_LOG_ROOT: /opt/rm65_ws/logs
     REALMAN_GRASP_PROFILE: ${REALMAN_GRASP_PROFILE:-}
@@ -81,6 +85,7 @@ x-rm65-rviz-common: &rm65-rviz-common
     ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
     ROS_LOCALHOST_ONLY: ${ROS_LOCALHOST_ONLY:-0}
     FASTDDS_BUILTIN_TRANSPORTS: ${FASTDDS_BUILTIN_TRANSPORTS:-UDPv4}
+    FASTRTPS_DEFAULT_PROFILES_FILE: /opt/rm65_ws/config/dds/fastdds_udp.xml
     REALMAN_CONFIG_ROOT: /opt/rm65_ws/config
     REALMAN_LOG_ROOT: /opt/rm65_ws/logs
     REALMAN_JOY_DEVICE: ${REALMAN_JOY_DEVICE:-auto}

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fast DDS 2.6 / ROS 2 Humble participant defaults, loaded through
+     FASTRTPS_DEFAULT_PROFILES_FILE on both the host and in containers.
+     Socket sizes are bytes (8 MiB per send/receive socket). First apply
+     config/sysctl/90-realman-dds.conf on every sending/receiving host, then
+     recreate the ROS processes: raising kernel limits does not resize sockets.
+     Linux reports twice these values in SO_RCVBUF/SO_SNDBUF and ss skmem.
+     Explicit UDPv4 avoids host/container shared-memory ABI incompatibility.
+     Endpoint QoS remains controlled by ROS; RMW_FASTRTPS_USE_QOS_FROM_XML is
+     deliberately unnecessary for this participant transport configuration. -->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>realman_udp_8mib</transport_id>
+      <type>UDPv4</type>
+      <sendBufferSize>8388608</sendBufferSize>
+      <receiveBufferSize>8388608</receiveBufferSize>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="realman_udp" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>realman_udp_8mib</transport_id>
+      </userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+    </rtps>
+  </participant>
+</profiles>

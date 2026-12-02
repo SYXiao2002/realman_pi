@@ -19,6 +19,13 @@ if [[ -r "$WS_MAIN/.env" ]]; then
   done < "$WS_MAIN/.env"
 fi
 
+# Report a missing host prerequisite before Fast DDS fails creating sockets.
+# The stop path must still work on a host whose limits have not been applied.
+if [[ "$action" == start ]] && ! bash "$WS_MAIN/scripts/configure_dds_buffers.sh" check; then
+  echo 'start_sensors: run sudo bash scripts/configure_dds_buffers.sh apply, then start again' >&2
+  exit 1
+fi
+
 unset AMENT_CURRENT_PREFIX AMENT_SHELL
 source /opt/ros/humble/setup.bash
 if [[ -n "${REALMAN_ORBBEC_ROS2_SETUP:-}" ]]; then
@@ -32,6 +39,9 @@ fi
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
 export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-0}"
 export FASTDDS_BUILTIN_TRANSPORTS="${FASTDDS_BUILTIN_TRANSPORTS:-UDPv4}"
+# Host path differs from Compose's /opt/rm65_ws/config mount. Always use the
+# project profile so cameras request the same UDP buffers as their subscribers.
+export FASTRTPS_DEFAULT_PROFILES_FILE="$WS_MAIN/config/dds/fastdds_udp.xml"
 export RCUTILS_COLORIZED_OUTPUT=1
 export REALMAN_CONFIG_ROOT="$WS_MAIN/config"
 export ROS_LOG_DIR="${REALMAN_LOG_ROOT:-$WS_MAIN/logs}/$(date +%Y%m%d_%H%M%S)"
