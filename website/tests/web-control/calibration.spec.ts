@@ -116,6 +116,38 @@ test("calibration page loads config and sends single-arm capture/solve requests"
   await expect(page.locator("#log")).toContainText("标定完成：solved");
 });
 
+test("selected sessions update layout and import both hand-eye transforms in one request", async ({ page }) => {
+  await page.route("**/api/calibration/sessions**", async (route) => {
+    await route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({ sessions: [
+        { session_id: "session-left-dec2", arm_id: "l", sample_count: 30, recoverable: true, solved: true },
+        { session_id: "session-right-dec2", arm_id: "r", sample_count: 30, recoverable: true, solved: true },
+      ] }),
+    });
+  });
+  await page.goto("calibration.html");
+  await page.locator("#layout-left").selectOption("session-left-dec2");
+  await page.locator("#layout-right").selectOption("session-right-dec2");
+  await page.locator("#update-layout").click();
+
+  const request = await page.evaluate(() => JSON.parse((window as any).__calibrationMessages.at(-1)));
+  expect(request).toMatchObject({
+    type: "update_calibration_layout",
+    left_session_id: "session-left-dec2",
+    right_session_id: "session-right-dec2",
+  });
+  await page.evaluate((requestId) => {
+    (window as any).__calibrationSocket.emit("message", { data: JSON.stringify({
+      type: "calibration_layout_result", request_id: requestId, success: true,
+      layout_updated: true, layout_backup_file: "/config/three_robots.yaml.bak",
+      message: "right-arm layout and left/right wrist-camera hand-eye extrinsics updated; backups saved",
+    }) });
+  }, request.request_id);
+  await expect(page.locator("#layout-result")).toContainText("hand-eye extrinsics updated");
+  await expect(page.locator("#layout-result")).toContainText("backups saved");
+});
+
 test("calibration page loads a historical session and solves that exact session", async ({ page }) => {
   await page.route("**/api/calibration/sessions", async (route) => {
     await route.fulfill({
