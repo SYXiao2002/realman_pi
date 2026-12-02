@@ -605,6 +605,44 @@ def test_motion_controller_prepare_jog_crosses_zero_with_rotated_tcp():
     assert port.released == ["token"]
 
 
+def test_prepare_uses_the_screened_135_degree_contact_roll_for_robot_target():
+    controller, port, obs, config = motion_setup()
+    base_camera = np.eye(4)
+    base_angle = np.deg2rad(25.)
+    base_camera[:3, :3] = [[np.cos(base_angle), -np.sin(base_angle), 0.],
+                           [np.sin(base_angle), np.cos(base_angle), 0.],
+                           [0., 0., 1.]]
+    base_camera[:3, 3] = [.1, -.05, .2]
+    obs["T_base_camera"] = base_camera
+
+    roll = np.deg2rad(135.)
+    screened_contact_camera = np.eye(4)
+    screened_contact_camera[:3, :3] = [[np.cos(roll), -np.sin(roll), 0.],
+                                       [np.sin(roll), np.cos(roll), 0.],
+                                       [0., 0., 1.]]
+    screened_contact_camera[:3, 3] = [.02, -.01, .03]
+    controller.review[2][0]["T_camera_contact"] = screened_contact_camera.tolist()
+    controller.review[2][0]["roll_degrees"] = 135
+
+    contact_base = rigid(base_camera @ screened_contact_camera)
+    expected = tcp_target(contact_base, -contact_base[:3, 2], config["prepare_distance_m"],
+                          configured_transform(config["T_contact_tcp"]))
+    original_contact, original_normal = suction_pose(
+        base_camera @ np.asarray(obs["result"]["T_camera_object"]),
+        controller.review[2][0]["contact_region"])
+    original_annotation_target = tcp_target(
+        original_contact, original_normal, config["prepare_distance_m"],
+        configured_transform(config["T_contact_tcp"]))
+
+    prepared = controller.prepare({"client_id": "client", "observation_id": "obs",
+                                   "result_id": "result", "grasp_id": "g1",
+                                   "review_confirmed": True}, lambda _event: None)
+
+    assert prepared["state"] == "ready"
+    np.testing.assert_allclose(port.targets[0][1], expected, atol=1e-9)
+    assert not np.allclose(port.targets[0][1][:3, :3], original_annotation_target[:3, :3])
+
+
 def test_motion_controller_rejects_preparation_with_no_joint_limit_valid_ik():
     controller, port, _obs, _config = motion_setup()
     controller.review[2][0]["pregrasp_ik"] = {

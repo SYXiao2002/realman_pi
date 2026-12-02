@@ -233,8 +233,18 @@ class MotionController:
                 ik_reason = _known_ik_failure(grasp.get("pregrasp_ik"))
                 if ik_reason:
                     raise ValueError(f"preparation target has no executable IK solution: {ik_reason}")
-                contact, normal = suction_pose(obs["T_base_camera"] @ rigid(obs["result"]["T_camera_object"]),
-                                               grasp["contact_region"])
+                screened_contact = grasp.get("T_camera_contact")
+                if screened_contact is not None:
+                    # Keep the exact screened orientation, including the
+                    # selected local-Z roll. Rebuilding from contact_region
+                    # here would silently restore the annotation tangent.
+                    T_base_camera = rigid(obs["T_base_camera"])
+                    contact = rigid(T_base_camera @ rigid(screened_contact))
+                    normal = -contact[:3, 2].copy()
+                else:
+                    contact, normal = suction_pose(
+                        obs["T_base_camera"] @ rigid(obs["result"]["T_camera_object"]),
+                        grasp["contact_region"])
                 c = self.config
                 jog = JogSession(contact, normal, configured_transform(c["T_contact_tcp"]), min_m=c["min_distance_m"],
                                  max_m=c["max_distance_m"], max_step_m=c["max_step_m"],
