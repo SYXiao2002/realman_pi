@@ -1,0 +1,7 @@
+string task_token
+realman_msgs/MotionWaypoint[] waypoints
+bool final
+---
+bool success
+uint32 submitted_waypoints
+string message

@@ -94,6 +94,7 @@ def test_motion_action_contracts_are_exact():
                 "realman_msgs/MotionWaypoint[] waypoints",
                 "float32 timeout_sec",
                 "string task_token",
+                "bool allow_append",
             ],
             [
                 "uint8 SUCCEEDED=0",
@@ -282,6 +283,14 @@ def test_motion_action_contracts_are_exact():
 
 
 def test_coordinate_service_contracts_are_exact():
+    _assert_interface_contract(
+        ROOT / "srv/AppendTrajectoryWaypoints.srv",
+        [
+            ["string task_token", "realman_msgs/MotionWaypoint[] waypoints", "bool final"],
+            ["bool success", "uint32 submitted_waypoints", "string message"],
+        ],
+    )
+
     _assert_interface_contract(
         ROOT / "srv/CaptureCalibrationSample.srv",
         [

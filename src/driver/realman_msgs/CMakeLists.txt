@@ -24,6 +24,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/SolveIk.srv"
   "srv/RecoverMotion.srv"
   "srv/TaskControl.srv"
+  "srv/AppendTrajectoryWaypoints.srv"
   "srv/TaskGripperCommand.srv"
   "srv/SetToolPower.srv"
   "srv/ConfirmGrasp.srv"
