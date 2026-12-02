@@ -19,7 +19,7 @@ const continuousPanel = document.createElement("section");
 continuousPanel.className = "pose-continuous";
 continuousPanel.innerHTML = `<div><strong>持续吸取</strong><span id="continuous-status" role="status">未运行</span></div><p id="continuous-detail">启动后自动采集、WAPR 批量解算并循环吸取；真空未建立时回初始位并短暂冷却该目标。</p><small id="continuous-counts">成功 0 · 未吸住 0 · 空周期 0</small>`;
 document.querySelector("#state")!.after(continuousPanel);
-document.querySelector("#auto-vacuum")!.textContent = "提升后读取真空开关：确认吸住则回初始姿态、放置、关吸盘并回初始姿态；明确未吸住则关吸盘、回初始姿态，并对该目标短暂冷却；真空状态未知时暂停循环。";
+document.querySelector("#auto-vacuum")!.textContent = "提升距离确认后读取真空开关：确认吸住则 MOVEJ 经初始姿态 blending 到放置位并停稳，关吸盘后回初始姿态；未吸住则关吸盘并回初始姿态；真空状态未知时暂停循环。";
 const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 function explainSuctionRejection(item: Message): string[] {
   const fmt = (value: unknown, digits = 1) => typeof value === "number" && Number.isFinite(value)
@@ -551,6 +551,7 @@ function applyMotion(msg: Message) {
   else if (!msg.lease_retained && !msg.busy) motionSession = "";
   if (msg.confirmed_mm != null) el<HTMLInputElement>("distance").value = Number(msg.confirmed_mm).toFixed(1);
   else if (msg.state === "returning_home") el<HTMLInputElement>("distance").value = "返回初始姿态";
+  else if (msg.state === "transiting_to_place") el<HTMLInputElement>("distance").value = "经初始姿态 blending 到放置位";
   else if (msg.state === "at_home") el<HTMLInputElement>("distance").value = "初始姿态到位";
   else if (msg.state === "returning_after_place") el<HTMLInputElement>("distance").value = "放置后回初始位";
   else if (msg.state === "completed") el<HTMLInputElement>("distance").value = "已回初始位";
@@ -751,7 +752,9 @@ function connect() {
       const yamlHome = Array.isArray(configuredHome) && configuredHome.length === 6 && configuredHome.every(Number.isFinite);
       const homeLabel = yamlHome ? "初始姿态（YAML）" : "控制器初始姿态";
       const homeDescription = yamlHome ? `初始关节角 [${configuredHome.map((value: number) => value.toFixed(3)).join(", ")}]°；` : "";
-      el("auto-path").textContent = `自动路径：${prepareDistanceMm.toFixed(0)} → ${secondPrepareDistanceMm.toFixed(0)} → ${(-contactOffsetMm).toFixed(0)} mm，BASE +Z 提升 ${liftHeightMm.toFixed(0)} mm；${homeDescription}吸到后 MOVEJ 回${homeLabel} → 确认到位 → MOVEJ 放置，关节角 ${placeJointDegrees.length ? `[${placeJointDegrees.map(value => value.toFixed(3)).join(", ")}]°` : "未配置"} → 关闭吸盘 → MOVEJ 回初始姿态；未吸到则关吸盘并回初始姿态`;
+      const minimumLiftMm = Number(waypoints.minimum_lift_height_mm ?? liftHeightMm);
+      const homeBlendPercent = Number(waypoints.home_place_blend_radius_percent ?? 0);
+      el("auto-path").textContent = `自动路径：${prepareDistanceMm.toFixed(0)} → ${secondPrepareDistanceMm.toFixed(0)} → ${(-contactOffsetMm).toFixed(0)} mm，BASE +Z 提升 ${liftHeightMm.toFixed(0)} mm（实测至少 ${minimumLiftMm.toFixed(0)} mm）；${homeDescription}确认吸住后 MOVEJ 经${homeLabel}（blend ${homeBlendPercent}%）到放置位并停稳，关节角 ${placeJointDegrees.length ? `[${placeJointDegrees.map(value => value.toFixed(3)).join(", ")}]°` : "未配置"} → 关闭吸盘 → MOVEJ 回初始姿态；未吸到则关吸盘并回初始姿态`;
       draw(msg); resultId = msg.result_id; motionReady = msg.motion_ready; motionState = "review";
       const cupMm = Number(msg.suction?.cup_diameter_m ?? .01) * 1000;
       el("cup-info").textContent = `吸盘实物直径 ${cupMm.toFixed(1)} mm，细线圈表示人工标注接触区域。`;
