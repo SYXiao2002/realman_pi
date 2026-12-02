@@ -1603,6 +1603,51 @@ def test_vendor_degrees_are_published_as_ros_radians():
     finally:
         _destroy_ros_nodes_and_shutdown(listener, node)
 
+
+@requires_ros_action_runtime
+def test_current_base_tcp_pose_publishes_without_velocity_estimator():
+    from builtin_interfaces.msg import Time
+    from geometry_msgs.msg import PoseStamped
+
+    class Publisher:
+        def __init__(self):
+            self.messages = []
+
+        def publish(self, message):
+            self.messages.append(message)
+
+    stamp = Time(sec=10)
+    current_pose = Publisher()
+    node = SimpleNamespace(
+        _maybe_reconnect=lambda: None,
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(
+            nanoseconds=10_000_000_000, to_msg=lambda: stamp)),
+        adapter=SimpleNamespace(
+            get_state=lambda: RobotState((0.,) * 6, True, "RM65-B", 0),
+            forward_kinematics=lambda _joints: (0, [.1, .2, .3, 0., 0., 0.]),
+        ),
+        arm_id="l",
+        joint_names=[f"joint_{index}" for index in range(1, 7)],
+        connected_publisher=Publisher(),
+        joint_state_publisher=Publisher(),
+        current_pose_publisher=current_pose,
+        _velocity_estimator=None,
+        _last_joint_count_error=0,
+        _report_state_error=lambda _state: None,
+    )
+    node._publish_current_pose = lambda stamp_value, pose: RealManDriverNode._publish_current_pose(
+        node, stamp_value, pose)
+
+    RealManDriverNode._publish_state(node)
+
+    assert len(current_pose.messages) == 1
+    message = current_pose.messages[0]
+    assert isinstance(message, PoseStamped)
+    assert message.header.frame_id == "l/base_link"
+    assert message.pose.position.z == pytest.approx(.3)
+    assert node.connected_publisher.messages[0].data is True
+    assert node.joint_state_publisher.messages[0].name == node.joint_names
+
 @requires_ros_action_runtime
 def test_auto_connect_mock_mode_publishes_zero_state():
     rclpy.init()

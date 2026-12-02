@@ -247,6 +247,26 @@ def test_trajectory_goal_reports_indexed_waypoint_errors():
     )
 
 
+def test_streaming_trajectory_accepts_one_initial_waypoint_only_when_enabled():
+    waypoint = {
+        "command": CommandType.MOVEL,
+        "pose_position_m": (0.1, 0.2, 0.3),
+        "pose_quaternion_wxyz": (1.0, 0.0, 0.0, 0.0),
+        "velocity_percent": 20,
+        "blend_radius_percent": 50,
+    }
+    result = validate_trajectory_goal({
+        "reference_type": ReferenceType.BASE,
+        "reference_name": "base",
+        "waypoints": [waypoint],
+        "timeout_sec": 5.0,
+        "allow_append": True,
+    })
+
+    assert result.valid
+    assert result.goal is not None and result.goal.allow_append is True
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [

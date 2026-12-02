@@ -310,6 +310,15 @@ class MotionCoordinator:
         self._owns_ownership = False
         self._active_action_type: Any | None = None
         self._active_waypoint_count = 0
+        self._stream_generation: int | None = None
+        self._stream_task_token = ""
+        self._stream_reference_type: ReferenceType | None = None
+        self._stream_reference_name = ""
+        self._stream_waypoints: list[Any] = []
+        self._stream_finalized = False
+        self._stream_append_in_progress = False
+        self._stream_revision = 0
+        self._stream_error = ""
 
     @property
     def active_generation(self) -> int | None:
@@ -959,6 +968,18 @@ class MotionCoordinator:
                 action_type=action_type,
             )
 
+        if goal.allow_append:
+            with self._condition:
+                self._stream_generation = generation
+                self._stream_task_token = getattr(request, "task_token", "")
+                self._stream_reference_type = goal.reference_type
+                self._stream_reference_name = goal.reference_name
+                self._stream_waypoints = list(goal.waypoints)
+                self._stream_finalized = False
+                self._stream_append_in_progress = False
+                self._stream_revision = 0
+                self._stream_error = ""
+
         current_joints: tuple[float, ...] = ()
         submitted = False
         submission_event_received = False
@@ -1096,10 +1117,11 @@ class MotionCoordinator:
                 "connected trajectory executing",
                 action_type=action_type,
                 waypoint_count=len(goal.waypoints),
-                submitted_waypoints=len(goal.waypoints),
+                submitted_waypoints=submitted_count,
             )
             deadline = self._monotonic() + goal.timeout_sec
             observed_active_trajectory = submission_event_received
+            stream_revision = 0
             while True:
                 if self._fast_stop_requested(generation):
                     return self._finish_after_requested_fast_stop(
@@ -1174,13 +1196,50 @@ class MotionCoordinator:
                     return self._finish_after_requested_fast_stop(
                         goal_handle, generation, current_joints
                     )
-                final_waypoint = goal.waypoints[-1]
+                stream_finalized = True
+                stream_waypoints = goal.waypoints
+                stream_error = ""
+                if goal.allow_append:
+                    with self._condition:
+                        if self._stream_generation == generation:
+                            if self._stream_revision != stream_revision:
+                                stream_revision = self._stream_revision
+                                observed_active_trajectory = (
+                                    trajectory_active is True or completion_event is True
+                                )
+                            stream_finalized = self._stream_finalized
+                            stream_waypoints = tuple(self._stream_waypoints)
+                            stream_error = self._stream_error
+                    if stream_error:
+                        return self._fast_controlled_stop(
+                            goal_handle, generation, goal, TerminalState.ABORTED,
+                            current_joints, stream_error, result_status=-1)
+                    if (not stream_finalized and trajectory_active is False
+                            and completion_event is True):
+                        # This completion belongs to the streamed prefix. Keep
+                        # the action/arm lease alive while the bridge decides
+                        # whether the suffix ends at home or continues to place.
+                        with self._condition:
+                            if (self._active_generation == generation and self._event is not None
+                                    and self._event == (generation, True)):
+                                self._event = None
+                                self._confirmed_event_generation = None
+                        observed_active_trajectory = False
+                        completion_event = None
+                    if (not stream_finalized and completion_event is False
+                            and observed_active_trajectory):
+                        return self._fast_controlled_stop(
+                            goal_handle, generation, goal, TerminalState.ABORTED,
+                            current_joints, "controller failed the streamed trajectory prefix",
+                            result_status=api2_status)
+                final_waypoint = stream_waypoints[-1]
                 final_joint_match = (
                     final_waypoint.command != CommandType.MOVEJ
                     or self._waypoint_has_converged(final_waypoint, current_joints)
                 )
                 trajectory_completed = (
-                    completion_event is True
+                    stream_finalized
+                    and completion_event is True
                     and observed_active_trajectory
                     and trajectory_active is False
                     and state_connected is True
@@ -1195,8 +1254,9 @@ class MotionCoordinator:
                     api2_status,
                     "waiting for connected trajectory completion",
                     action_type=action_type,
-                    waypoint_count=len(goal.waypoints),
-                    submitted_waypoints=len(goal.waypoints),
+                    waypoint_count=len(stream_waypoints),
+                    submitted_waypoints=(len(stream_waypoints) if stream_finalized
+                                         else len(goal.waypoints)),
                 )
                 if trajectory_completed:
                     self._confirm_completion_event(generation)
@@ -1245,6 +1305,120 @@ class MotionCoordinator:
             )
         finally:
             self._release_generation(generation)
+
+    def append_trajectory_waypoints(self, request: object) -> tuple[bool, int, str]:
+        """Append waypoints to an active, lease-owned streaming trajectory."""
+        token = getattr(request, "task_token", "")
+        raw_waypoints = getattr(request, "waypoints", ())
+        final = getattr(request, "final", None)
+        if not isinstance(token, str) or not isinstance(final, bool):
+            return False, 0, "task_token and final are required"
+        if not isinstance(raw_waypoints, Sequence) or isinstance(raw_waypoints, (str, bytes)):
+            return False, 0, "waypoints must be a non-empty sequence"
+        raw_waypoints = tuple(raw_waypoints)
+        if not raw_waypoints or len(raw_waypoints) > 255:
+            return False, 0, "append must contain between one and 255 waypoints"
+
+        with self._condition:
+            generation = self._stream_generation
+            if (generation is None or generation != self._active_generation
+                    or self._active_goal is None or self._active_action_type is not self.trajectory_action_type
+                    or self._stream_finalized or self._stream_append_in_progress):
+                return False, 0, "no open streaming trajectory accepts waypoints"
+            if token != self._stream_task_token or not self.ownership.command_admitted(self.arm_id, token):
+                return False, 0, "task lease does not own the active streaming trajectory"
+            if len(self._stream_waypoints) + len(raw_waypoints) > 256:
+                return False, 0, "streaming trajectory exceeds 256 waypoints"
+            reference_type = self._stream_reference_type
+            reference_name = self._stream_reference_name
+            self._stream_append_in_progress = True
+
+        validated = []
+        for index, waypoint in enumerate(raw_waypoints):
+            candidate = {
+                "command": getattr(waypoint, "command", None),
+                "reference_type": reference_type,
+                "reference_name": reference_name,
+                "joint_degrees": getattr(waypoint, "joint_degrees", ()),
+                "pose_position_m": getattr(waypoint, "pose_position_m", ()),
+                "pose_quaternion_wxyz": getattr(waypoint, "pose_quaternion_wxyz", ()),
+                "velocity_percent": getattr(waypoint, "velocity_percent", None),
+                "blend_radius_percent": getattr(waypoint, "blend_radius_percent", None),
+                "connect": False,
+                "timeout_sec": 1.0,
+            }
+            result = validate_goal(
+                candidate,
+                connected=bool(getattr(self.adapter, "connected", False)),
+                active_reference_type=reference_type,
+                active_reference_name=reference_name,
+                reference_resolver=self.reference_resolver,
+            )
+            if not result.valid or not isinstance(result.goal, ValidatedGoal):
+                with self._condition:
+                    if self._stream_generation == generation:
+                        self._stream_append_in_progress = False
+                        self._condition.notify_all()
+                return False, 0, f"waypoint[{index}]: {result.message}"
+            validated.append(result.goal)
+
+        with self._condition:
+            if (self._stream_generation != generation or self._active_generation != generation
+                    or self._stream_finalized or self._cancel_requested(generation)
+                    or not self.ownership.command_admitted(self.arm_id, token)):
+                if self._stream_generation == generation:
+                    self._stream_append_in_progress = False
+                    self._condition.notify_all()
+                return False, 0, "streaming trajectory was canceled or its lease expired"
+            # The initial chunk may have completed while sensing. Its callback
+            # must not be mistaken for completion of the newly appended chunk.
+            self._event = None
+            self._confirmed_event_generation = None
+            submitted = 0
+            for index, goal in enumerate(validated):
+                interruption = self._submission_interruption_locked(
+                    self._active_goal, generation
+                )
+                if interruption is not None:
+                    self._stream_error = interruption[2]
+                    break
+                connect = not (final and index == len(validated) - 1)
+                try:
+                    if goal.command == CommandType.MOVEJ:
+                        status = self.adapter.movej(
+                            list(goal.joint_degrees), goal.velocity_percent,
+                            goal.blend_radius_percent, connect=connect)
+                    elif goal.command == CommandType.MOVEL:
+                        pose = [*goal.pose_position_m, *goal.pose_quaternion_wxyz]
+                        status = self.adapter.movel(
+                            pose, goal.velocity_percent, goal.blend_radius_percent,
+                            connect=connect)
+                    else:
+                        pose = [*goal.pose_position_m, *goal.pose_quaternion_wxyz]
+                        status = self.adapter.movej_p(
+                            pose, goal.velocity_percent, goal.blend_radius_percent,
+                            connect=connect)
+                    status = int(status)
+                except Exception as error:
+                    status = _nonzero_status(getattr(self.adapter, "last_error", -1))
+                    self._log("error", f"streamed waypoint submission failed: {error}")
+                if status != 0:
+                    self._stream_error = f"streamed waypoint submission failed with API2 status {status}"
+                    break
+                submitted += 1
+            if self._stream_error:
+                self._stream_finalized = True
+                self._stream_append_in_progress = False
+                self._condition.notify_all()
+                return False, submitted, self._stream_error
+
+            self._stream_waypoints.extend(validated)
+            self._active_waypoint_count = len(self._stream_waypoints)
+            self._stream_finalized = final
+            self._stream_revision += 1
+            self._stream_append_in_progress = False
+            self._condition.notify_all()
+            return True, submitted, "streamed waypoints submitted"
 
     def shutdown(self, timeout_sec: float | None = None) -> int:
         """Immediately stop motion and wait briefly for active execution to unwind."""
@@ -1654,6 +1828,8 @@ class MotionCoordinator:
                         *waypoint.pose_position_m,
                         *waypoint.pose_quaternion_wxyz,
                     ]
+                    # Close the submitted prefix so the controller starts it;
+                    # keep the ROS action open for a later lease-authenticated suffix.
                     connect = index < len(goal.waypoints) - 1
                     if waypoint.command == CommandType.MOVEJ:
                         status = self.adapter.movej(
@@ -2546,6 +2722,15 @@ class MotionCoordinator:
                 self._shutdown_generation = None
                 self._active_action_type = None
                 self._active_waypoint_count = 0
+                self._stream_generation = None
+                self._stream_task_token = ""
+                self._stream_reference_type = None
+                self._stream_reference_name = ""
+                self._stream_waypoints = []
+                self._stream_finalized = False
+                self._stream_append_in_progress = False
+                self._stream_revision = 0
+                self._stream_error = ""
                 # A confirmed physical stop can release arm ownership even if
                 # a generation-less callback channel remains quarantined. The
                 # node must reset that channel before accepting another goal.

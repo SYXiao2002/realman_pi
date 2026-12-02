@@ -29,6 +29,7 @@ from realman_msgs.srv import (
     GetCurrentPose,
     GetJointLimits,
     RecoverMotion,
+    AppendTrajectoryWaypoints,
     SelectFrame,
     SetToolPower,
     SolveIk,
@@ -379,6 +380,7 @@ class RealManDriverNode(Node):
             callback_group=self.velocity_command_callback_group,
         )
         self.joint_state_publisher = self.create_publisher(JointState, "joint_states", 10)
+        self.current_pose_publisher = self.create_publisher(PoseStamped, "current_pose", 10)
         self.cartesian_velocity_state_publisher = self.create_publisher(
             CartesianVelocityState,
             "cartesian_velocity/state",
@@ -403,6 +405,12 @@ class RealManDriverNode(Node):
         self._services = [
             self.create_service(TaskControl, "task_control", self._task_control,
                                 callback_group=self.task_callback_group),
+            self.create_service(
+                AppendTrajectoryWaypoints,
+                "append_trajectory_waypoints",
+                self._append_trajectory_waypoints,
+                callback_group=self.motion_callback_group,
+            ),
             self.create_service(Trigger, "connect", self._connect),
             self.create_service(Trigger, "disconnect", self._disconnect),
             self.create_service(Trigger, "stop", self._stop),
@@ -573,6 +581,15 @@ class RealManDriverNode(Node):
             self.get_logger().info(
                 f"task_control operation={label} phase=end success={response.success} "
                 f"leased={response.leased} expired={response.expired} busy={busy} elapsed_ms={elapsed_ms:.3f}")
+        return response
+
+    def _append_trajectory_waypoints(
+            self, request: AppendTrajectoryWaypoints.Request,
+            response: AppendTrajectoryWaypoints.Response):
+        success, submitted, message = self.motion_coordinator.append_trajectory_waypoints(request)
+        response.success = success
+        response.submitted_waypoints = submitted
+        response.message = message
         return response
 
     def _check_task_lease(self):
@@ -1511,31 +1528,40 @@ class RealManDriverNode(Node):
         message.position = [math.radians(float(value)) for value in state.joint_degrees]
         self.joint_state_publisher.publish(message)
         estimator = getattr(self, "_velocity_estimator", None)
-        if estimator is not None:
-            fk = getattr(self.adapter, "forward_kinematics", None)
-            if not callable(fk):
-                estimator.reset()
-                measured = estimator.latest(stamp_ns)
-            else:
-                try:
-                    fk_status, base_pose = fk(list(state.joint_degrees))
-                except Exception as error:
-                    self.get_logger().debug(
-                        f"RealMan FK state read failed for velocity telemetry: {error}"
-                    )
+        fk = getattr(self.adapter, "forward_kinematics", None)
+        measured = None
+        if callable(fk):
+            try:
+                fk_status, base_pose = fk(list(state.joint_degrees))
+            except Exception as error:
+                self.get_logger().debug(
+                    f"RealMan FK state read failed for TCP feedback: {error}"
+                )
+                if estimator is not None:
                     estimator.reset()
                     measured = estimator.latest(stamp_ns)
-                else:
-                    if fk_status == 0:
+            else:
+                if fk_status == 0:
+                    if estimator is not None:
                         estimator.update(stamp_ns, base_pose)
                         measured = estimator.latest(stamp_ns)
-                    else:
-                        self.get_logger().debug(
-                            "RealMan FK state read failed for velocity telemetry "
-                            f"with API2 status {fk_status}"
-                        )
+                    self._publish_current_pose(now.to_msg(), base_pose)
+                else:
+                    self.get_logger().debug(
+                        f"RealMan FK state read failed for TCP feedback with API2 status {fk_status}"
+                    )
+                    if estimator is not None:
                         estimator.reset()
                         measured = estimator.latest(stamp_ns)
+        elif estimator is not None:
+            estimator.reset()
+            measured = estimator.latest(stamp_ns)
+
+        if estimator is not None:
+            if measured is None:
+                # No FK sample is available to update measured velocity.
+                estimator.reset()
+                measured = estimator.latest(stamp_ns)
             self._publish_cartesian_velocity_state(now.to_msg(), measured)
         self._report_state_error(state)
 
@@ -1563,6 +1589,19 @@ class RealManDriverNode(Node):
         message.measured_valid = measured.valid
         message.command_age_ms = state.command_age_ms
         message.measured_age_ms = measured.age_ms
+        publisher.publish(message)
+
+    def _publish_current_pose(self, stamp: Any, pose_xyzrpy: list[float]) -> None:
+        publisher = getattr(self, "current_pose_publisher", None)
+        if publisher is None:
+            return
+        position, orientation = pose_xyzrpy[:3], euler_to_quaternion(*pose_xyzrpy[3:])
+        message = PoseStamped()
+        message.header.stamp = stamp
+        message.header.frame_id = f"{self.arm_id}/base_link"
+        message.pose.position.x, message.pose.position.y, message.pose.position.z = position
+        (message.pose.orientation.w, message.pose.orientation.x,
+         message.pose.orientation.y, message.pose.orientation.z) = orientation
         publisher.publish(message)
 
     def _report_state_error(self, state: RobotState) -> None:

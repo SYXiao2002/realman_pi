@@ -298,7 +298,7 @@ def pose_goal(command: CommandType) -> Goal:
     )
 
 
-def trajectory_goal(*, timeout_sec: float = 1.0) -> SimpleNamespace:
+def trajectory_goal(*, timeout_sec: float = 1.0, allow_append: bool = False) -> SimpleNamespace:
     return SimpleNamespace(
         reference_type=int(ReferenceType.BASE),
         reference_name="base",
@@ -321,6 +321,8 @@ def trajectory_goal(*, timeout_sec: float = 1.0) -> SimpleNamespace:
             ),
         ],
         timeout_sec=timeout_sec,
+        task_token="",
+        allow_append=allow_append,
     )
 
 
@@ -486,6 +488,90 @@ def test_connected_trajectory_submits_connected_points_and_completes_once():
         ("movej", [2.0] * 6, 20, 10, False),
     ]
     assert ownership.is_busy("l") is False
+
+
+@pytest.mark.parametrize("holding", [True, False])
+@pytest.mark.parametrize("initial_count", [1, 2])
+def test_streamed_trajectory_appends_conditional_home_place_branch(holding, initial_count):
+    coordinator, adapter, clock, ownership = make_coordinator()
+    request = trajectory_goal(timeout_sec=5.0, allow_append=True)
+    request.waypoints = [SimpleNamespace(
+        command=int(CommandType.MOVEL), joint_degrees=(), pose_position_m=(.1, .2, .3),
+        pose_quaternion_wxyz=(1., 0., 0., 0.), velocity_percent=20, blend_radius_percent=60)]
+    if initial_count == 2:
+        request.waypoints.append(SimpleNamespace(
+            command=int(CommandType.MOVEL), joint_degrees=(), pose_position_m=(.1, .2, .4),
+            pose_quaternion_wxyz=(1., 0., 0., 0.), velocity_percent=20, blend_radius_percent=60))
+    handle = FakeGoalHandle(request)
+    assert coordinator.trajectory_goal_callback(request) == FakeGoalResponse.ACCEPT
+
+    home = SimpleNamespace(command=int(CommandType.MOVEJ), joint_degrees=(10.,) * 6,
+                           pose_position_m=(), pose_quaternion_wxyz=(),
+                           velocity_percent=30, blend_radius_percent=70)
+    place = SimpleNamespace(command=int(CommandType.MOVEJ), joint_degrees=(20.,) * 6,
+                            pose_position_m=(), pose_quaternion_wxyz=(),
+                            velocity_percent=30, blend_radius_percent=0)
+    appended = []
+
+    def decide_branch():
+        if appended:
+            return
+        appended.append(coordinator.append_trajectory_waypoints(SimpleNamespace(
+            task_token="", waypoints=[home, place] if holding else [home], final=True)))
+        assert appended[-1][0] is True
+        adapter.joints = (20.,) * 6 if holding else (10.,) * 6
+        adapter.stopped = True
+        coordinator.handle_event(SimpleNamespace(event_type=1, trajectory_state=True, device=0))
+
+    clock.on_sleep = decide_branch
+    result = coordinator.execute_trajectory(handle)
+
+    assert result.terminal_state == FakeTrajectoryResult.SUCCEEDED
+    assert result.completed_waypoints == initial_count + (2 if holding else 1)
+    assert handle.transitions == ["succeeded"]
+    commands = [call for call in adapter.calls if call[0] in {"movel", "movej"}]
+    assert [call[0] for call in commands[:initial_count]] == ["movel"] * initial_count
+    assert [call[-1] for call in commands[:initial_count]] == (
+        [True] * (initial_count - 1) + [False])
+    assert commands[initial_count] == ("movej", [10.] * 6, 30, 70, holding)
+    if holding:
+        assert commands[initial_count + 1] == ("movej", [20.] * 6, 30, 0, False)
+    assert ownership.is_busy("l") is False
+
+
+def test_stream_append_requires_the_active_task_lease():
+    coordinator, adapter, _clock, _ownership = make_coordinator()
+    request = trajectory_goal(timeout_sec=5.0, allow_append=True)
+    request.task_token = "active-token"
+    # Reserve and execute enough of the action on another thread to expose its stream.
+    ownership = coordinator.ownership
+    ownership.acquire_task("l", "pose6d", 30.0)
+    lease, _busy = ownership.task_state("l")
+    request.task_token = lease.token
+    assert coordinator.trajectory_goal_callback(request) == FakeGoalResponse.ACCEPT
+    handle = FakeGoalHandle(request)
+    errors = []
+
+    def run():
+        try:
+            coordinator.execute_trajectory(handle)
+        except Exception as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert coordinator.active_generation is not None
+        invalid = coordinator.append_trajectory_waypoints(SimpleNamespace(
+            task_token="wrong-token", waypoints=[SimpleNamespace(
+                command=int(CommandType.MOVEJ), joint_degrees=(1.,) * 6,
+                pose_position_m=(), pose_quaternion_wxyz=(), velocity_percent=20,
+                blend_radius_percent=0)], final=True))
+        assert invalid[0] is False and "task lease" in invalid[2]
+    finally:
+        coordinator.fast_stop()
+        worker.join(2)
+    assert not worker.is_alive() and not errors
 
 
 def test_connected_trajectory_partial_submission_is_fast_stopped():

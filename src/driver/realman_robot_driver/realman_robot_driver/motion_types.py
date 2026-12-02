@@ -130,6 +130,7 @@ class ValidatedTrajectoryGoal:
     reference_name: str
     waypoints: tuple[ValidatedWaypoint, ...]
     timeout_sec: float
+    allow_append: bool = False
 
 
 @dataclass(frozen=True)
@@ -364,6 +365,10 @@ def validate_trajectory_goal(
         errors.append("arm is not connected")
     elif connected is not None and not isinstance(connected, bool):
         errors.append("connected must be a boolean or None")
+    allow_append = _field(goal, "allow_append", False)
+    if not isinstance(allow_append, bool):
+        errors.append("allow_append must be a boolean")
+        allow_append = False
 
     active_type: ReferenceType | None = None
     if active_reference_type is not None:
@@ -393,8 +398,9 @@ def validate_trajectory_goal(
     except TypeError:
         waypoint_values = ()
         errors.append("waypoints must contain at least two points")
-    if len(waypoint_values) < 2:
-        errors.append("waypoints must contain at least two points")
+    if len(waypoint_values) < (1 if allow_append else 2):
+        errors.append("streaming trajectory needs one point" if allow_append
+                      else "waypoints must contain at least two points")
     elif len(waypoint_values) > 256:
         errors.append("waypoints must contain no more than 256 points")
 
@@ -449,6 +455,7 @@ def validate_trajectory_goal(
             reference_name=reference_name,
             waypoints=tuple(waypoints),
             timeout_sec=timeout,
+            allow_append=allow_append,
         ),
     )
 
