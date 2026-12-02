@@ -727,13 +727,31 @@ class MotionCoordinator:
                 # the trajectory query and timeout remain the fail-closed
                 # paths for a command that never starts.
                 if completion_event is False and observed_active_trajectory:
+                    evidence = (
+                        f"controller reported trajectory failure; command={goal.command.name} "
+                        f"observed_active={observed_active_trajectory} "
+                        f"trajectory_active={trajectory_active} completion_event={completion_event} "
+                        f"current_joint_degrees={[round(value, 3) for value in current_joints]}"
+                    )
+                    if goal.command == CommandType.MOVEJ:
+                        evidence += (
+                            " target_joint_degrees="
+                            f"{[round(value, 3) for value in goal.joint_degrees]}"
+                        )
+                    else:
+                        evidence += (
+                            " target_pose_position_m="
+                            f"{[round(value, 5) for value in goal.pose_position_m]}"
+                            " target_pose_quaternion_wxyz="
+                            f"{[round(value, 5) for value in goal.pose_quaternion_wxyz]}"
+                        )
                     return self._fast_controlled_stop(
                         goal_handle,
                         generation,
                         goal,
                         TerminalState.ABORTED,
                         current_joints,
-                        "controller reported trajectory failure",
+                        evidence,
                         result_status=api2_status,
                     )
                 if (

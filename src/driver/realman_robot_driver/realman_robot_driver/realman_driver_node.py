@@ -535,6 +535,11 @@ class RealManDriverNode(Node):
 
     def _task_control(self, request: TaskControl.Request, response: TaskControl.Response):
         """Short task admission operations; tokens never appear in ROS logs."""
+        started = time.monotonic()
+        label = next((name for name in ("ACQUIRE", "RENEW", "RELEASE", "RESERVE_EXTERNAL", "RELEASE_EXTERNAL", "STATUS")
+                      if request.operation == getattr(TaskControl.Request, name)), "UNKNOWN")
+        if label == "ACQUIRE":
+            self.get_logger().info("task_control operation=ACQUIRE phase=begin")
         response.success = False
         try:
             operation = request.operation
@@ -563,6 +568,11 @@ class RealManDriverNode(Node):
         response.expired = self.arm_ownership.expired_task(self.arm_id)
         response.owner_id = lease.owner_id if lease is not None else ""
         response.command_busy = busy
+        elapsed_ms = (time.monotonic() - started) * 1000
+        if label in ("ACQUIRE", "RELEASE") or not response.success or elapsed_ms >= 100:
+            self.get_logger().info(
+                f"task_control operation={label} phase=end success={response.success} "
+                f"leased={response.leased} expired={response.expired} busy={busy} elapsed_ms={elapsed_ms:.3f}")
         return response
 
     def _check_task_lease(self):

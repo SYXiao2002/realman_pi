@@ -260,15 +260,30 @@ class MotionRosPort:
             raise TimeoutError(
                 f"{operation} unavailable after {timeout:g}s waiting for service discovery"
             )
+        trace_task = client is self.task and not status_query
+        if trace_task:
+            self.node.get_logger().info(f"{operation} phase=send response_budget_sec={timeout:g}")
         future = client.call_async(request)
         started = time.monotonic()
 
         def wait():
-            response = self._wait_future(
-                future, timeout, operation=operation,
-                read_only=read_only or status_query,
-            )
+            try:
+                response = self._wait_future(
+                    future, timeout, operation=operation,
+                    read_only=read_only or status_query,
+                )
+            except TimeoutError:
+                if trace_task:
+                    self.node.get_logger().warning(
+                        f"{operation} phase=timeout response_ready={future.done()} "
+                        f"elapsed_ms={(time.monotonic() - started) * 1000:.1f}; no automatic resend")
+                raise
             elapsed = time.monotonic() - started
+            if trace_task:
+                self.node.get_logger().info(
+                    f"{operation} phase=reply elapsed_ms={elapsed * 1000:.1f} "
+                    f"success={response.success} leased={getattr(response, 'leased', None)} "
+                    f"busy={getattr(response, 'command_busy', None)}")
             if (read_only or status_query) and elapsed > control_timeout:
                 self.node.get_logger().warning(
                     f"slow {operation}: response received after {elapsed:.3f}s"
@@ -283,6 +298,9 @@ class MotionRosPort:
                 with lock:
                     late = timed_out["value"]
                 if late:
+                    self.node.get_logger().warning(
+                        f"{operation} phase=late_reply elapsed_ms={(time.monotonic() - started) * 1000:.1f}; "
+                        "reconciling the original request, no resend")
                     on_late(done)
 
             try:

@@ -1065,6 +1065,41 @@ def test_stale_failure_event_before_movel_activity_does_not_abort_new_goal():
     assert ownership.is_busy("l") is False
 
 
+def test_movel_failure_preserves_controller_event_and_motion_evidence():
+    adapter = FakeAdapter()
+    coordinator, adapter, clock, ownership = make_coordinator(adapter=adapter)
+    goal = replace(pose_goal(CommandType.MOVEL), timeout_sec=0.2)
+    handle = FakeGoalHandle(goal)
+    emitted = False
+
+    def fail_active_trajectory():
+        nonlocal emitted
+        if emitted:
+            return
+        emitted = True
+        adapter.stopped = True
+        coordinator.handle_event(
+            SimpleNamespace(
+                event_type=1,
+                trajectory_state=False,
+                trajectory_connect=0,
+                device=0,
+            )
+        )
+
+    clock.on_sleep = fail_active_trajectory
+    result = coordinator.execute(handle)
+
+    assert result.terminal_state == FakeResult.ABORTED
+    assert "command=MOVEL" in result.message
+    assert "trajectory_active=False completion_event=False" in result.message
+    assert "current_joint_degrees=" in result.message
+    assert "target_pose_position_m=" in result.message
+    assert "initial_api2_status=0" in result.message
+    assert adapter.calls.count(("stop",)) == 1
+    assert ownership.is_busy("l") is False
+
+
 def test_vendor_submission_error_aborts_and_preserves_api2_status():
     adapter = FakeAdapter()
     adapter.move_status = 37
