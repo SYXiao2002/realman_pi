@@ -15,7 +15,7 @@ ACTION_NAMES = frozenset(
 MAX_REQUEST_ID_LENGTH = 96
 # Sanity cap only; gripper_manager enforces the real per-gripper travel.
 MAX_GRIPPER_POSITION = 1_000_000
-WRITE_LIMIT_COMMANDS = frozenset({"set_limits", "move_raw", "tool_power_set"})
+WRITE_LIMIT_COMMANDS = frozenset({"set_limits", "move_raw", "tool_power_set", "flexible_feeder_trigger"})
 
 
 class ProtocolError(ValueError):
@@ -251,6 +251,13 @@ def _parse_gripper_command(message: dict[str, Any]) -> dict[str, Any]:
     if command == "move_raw":
         normalized["position"] = _gripper_position(message, "position", request_id)
     return normalized
+
+
+def _parse_flexible_feeder(message: dict[str, Any]) -> dict[str, Any]:
+    request_id = _request_id(message)
+    if set(message) != {"type", "request_id"}:
+        raise ProtocolError("invalid_field", "feeder commands accept no parameters", request_id)
+    return {"type": message["type"], "request_id": request_id}
 
 
 def _parse_tool_power(message: dict[str, Any]) -> dict[str, Any]:
@@ -623,6 +630,8 @@ _ARMLESS_PARSERS = {
     "gripper_command": _parse_gripper_command,
     "tool_power_status": _parse_tool_power,
     "tool_power_set": _parse_tool_power,
+    "flexible_feeder_status": _parse_flexible_feeder,
+    "flexible_feeder_trigger": _parse_flexible_feeder,
     "plan_grasp": _parse_plan_grasp,
     "pose6d_capture": _parse_pose6d,
     "pose6d_continuous_start": _parse_pose6d,

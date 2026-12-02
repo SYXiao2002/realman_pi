@@ -5,6 +5,22 @@ import pytest
 from realman_web_control.protocol import ProtocolError, parse_message
 
 
+@pytest.mark.parametrize("operation", ["status", "trigger"])
+def test_flexible_feeder_has_no_browser_controlled_parameters(operation):
+    from realman_web_control.protocol import reject_if_read_only
+
+    message = {"type": f"flexible_feeder_{operation}", "request_id": "feeder-1"}
+    assert parse_message(json.dumps(message)) == message
+    for field, value in (("pulse_ms", 100), ("port", "/dev/other"), ("seconds", 1), ("arm", "r")):
+        with pytest.raises(ProtocolError, match="no parameters"):
+            parse_message(json.dumps({**message, field: value}))
+    if operation == "trigger":
+        with pytest.raises(ProtocolError, match="read-only"):
+            reject_if_read_only(message["type"], True, "feeder-1")
+    else:
+        reject_if_read_only(message["type"], True, "feeder-1")
+
+
 def test_keyboard_state_uses_l_r_physical_codes_and_safe_sequence():
     message = {"type": "keyboard_state", "arm": "l", "keys": ["KeyW", "KeyD"], "sequence": 42}
     assert parse_message(json.dumps(message)) == message

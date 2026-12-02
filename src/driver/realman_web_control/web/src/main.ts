@@ -4,6 +4,7 @@ import URDFLoader from "urdf-loader";
 import "./theme.css";
 import "./style.css";
 import { VacuumIndicators } from "./vacuum_status";
+import { FlexibleFeederControl } from "./flexible_feeder";
 import { AXIS_COLORS, VelocityTrace } from "./velocity_trace";
 import { parsePoseGoal, parseMotionSettings, motionRequest } from "./motion_goal";
 import { activeRouterBranch, ancestors, buildBtTree, findInputRouter, renderBreadcrumb, renderBtNode, type BtRuntime } from "./bt_tree";
@@ -170,6 +171,7 @@ app.innerHTML = `
     </div>
     <aside class="controls">
       <section class="panel panel-section" aria-label="吸盘状态"><div class="panel-heading compact"><div><span class="eyebrow">VACUUM / L + R</span><h2>吸盘状态</h2></div></div><div id="vacuum-status"></div></section>
+      <section class="panel panel-section" aria-label="柔性供料器"><div class="panel-heading compact"><div><span class="eyebrow">FLEXIBLE FEEDER</span><h2>柔性供料器</h2></div></div><div id="flexible-feeder"></div></section>
       <section id="input-mode-card" class="panel panel-section input-mode-card" hidden>
         <div class="panel-heading compact"><div><span class="eyebrow">GLOBAL INPUT</span><h2>输入模式</h2></div><span id="input-mode-active" class="mini-state">WAIT</span></div>
         <div class="input-mode-body"><label>当前选择<select id="input-mode-select" aria-label="输入模式"></select></label><div id="input-mode-detail" class="input-mode-detail" aria-live="polite">等待输入模式状态</div></div>
@@ -296,6 +298,7 @@ const canvas = $("#canvas") as HTMLCanvasElement;
 const viewer = $("#viewer");
 const fleetStrip = $("#fleet-strip");
 const vacuumIndicators = new VacuumIndicators($("#vacuum-status"));
+const flexibleFeeder = new FlexibleFeederControl($("#flexible-feeder"), message => send(message));
 const selectedArmLabel = $("#selected-arm-label");
 const inputModeCard = $("#input-mode-card") as HTMLElement;
 const inputModeSelect = $("#input-mode-select") as HTMLSelectElement;
@@ -1582,6 +1585,7 @@ function updateGripperList(list: any[]) {
 
 function handleMessage(message: Message) {
   vacuumIndicators.receive(message);
+  if (flexibleFeeder.receive(message)) return;
   if (message.type === "hello") {
     readOnly = Boolean(message.read_only);
     mode.textContent = readOnly ? "READ ONLY" : "CONTROL READY";
@@ -1945,10 +1949,12 @@ function connect() {
   socket = new WebSocket(`${protocol}://${location.host}/ws`);
   socket.addEventListener("open", () => {
     setConnection(true);
+    flexibleFeeder.connect();
     updateButtons();
   });
   socket.addEventListener("close", () => {
     vacuumIndicators.disconnect();
+    flexibleFeeder.disconnect();
     releaseKeyboardInput();
     setConnection(false);
     activeInputModeRequest = "";

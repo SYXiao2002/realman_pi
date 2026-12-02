@@ -1,0 +1,5 @@
+.feeder-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.feeder-status, .feeder-result { margin: 10px 0 0; overflow-wrap: anywhere; }
+.feeder-result { font-size: 12px; color: var(--text-2); }
+.feeder-result:empty { display: none; }
+.feeder-result[data-error="true"] { color: var(--danger); }

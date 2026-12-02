@@ -204,6 +204,15 @@ class WebControlNode(Node):
             "set": self.create_client(SetBool, "/r/tool_power", callback_group=self._callback_group),
             "status": self.create_client(Trigger, "/r/tool_power_status", callback_group=self._callback_group),
         }
+        self._flexible_feeder_clients = {
+            operation: self.create_client(
+                Trigger, f"/flexible_feeder/{operation}", callback_group=self._callback_group,
+            ) for operation in ("trigger", "status")
+        }
+        self._flexible_feeder_requests = {}
+        self._flexible_feeder_timer = self.create_timer(
+            0.5, self._expire_flexible_feeder_requests, callback_group=self._callback_group,
+        )
         self._grippers = {}
         self._gripper_clients = {}
         self._gripper_states = {}
@@ -516,6 +525,8 @@ class WebControlNode(Node):
             self._gripper_command(client_id, message)
         elif message_type in {"tool_power_set", "tool_power_status"}:
             self._tool_power_command(client_id, message)
+        elif message_type in {"flexible_feeder_trigger", "flexible_feeder_status"}:
+            self._flexible_feeder_command(client_id, message)
         elif message_type == "select_input_mode":
             self._apply_input_mode_effects(self._input_modes.select_mode(client_id, message))
         elif message_type == "keyboard_state":
@@ -897,6 +908,53 @@ class WebControlNode(Node):
         future = client.call_async(request)
         future.add_done_callback(lambda completed: self._gripper_result(client_id, name, command, request_id, completed))
         self._server.send_event({"type": "gripper_result", "name": name, "command": command, "request_id": request_id, "state": "requested"}, client_id)
+
+    @_serialized_control
+    def _flexible_feeder_command(self, client_id: str, message: dict[str, Any]) -> None:
+        request_id = message["request_id"]
+        operation = message["type"].removeprefix("flexible_feeder_")
+        reject_if_read_only(message["type"], self._server.read_only, request_id)
+        client = self._flexible_feeder_clients[operation]
+        if not client.service_is_ready():
+            raise ProtocolError("flexible_feeder_unavailable", "供料器服务未启动", request_id)
+        key = (client_id, request_id)
+        if key in self._flexible_feeder_requests:
+            raise ProtocolError("duplicate_request", "请求仍在处理中", request_id)
+        future = client.call_async(Trigger.Request())
+        self._flexible_feeder_requests[key] = (future, client, time.monotonic() + 3.0, operation)
+        future.add_done_callback(lambda completed: self._flexible_feeder_result(key, completed))
+
+    @_serialized_control
+    def _flexible_feeder_result(self, key, future) -> None:
+        pending = self._flexible_feeder_requests.pop(key, None)
+        if pending is None:
+            return  # Expired requests never replay or update a later browser request.
+        operation = pending[3]
+        try:
+            response = future.result()
+            payload = json.loads(response.message)
+            if not isinstance(payload, dict):
+                raise ValueError("供料器返回了无效状态")
+            event = {**payload, "success": bool(response.success)}
+        except Exception as error:
+            event = {"success": False, "available": False, "message": str(error)}
+        self._server.send_event({**event, "type": "flexible_feeder_state", "operation": operation,
+                                 "request_id": key[1]}, key[0])
+
+    @_serialized_control
+    def _expire_flexible_feeder_requests(self) -> None:
+        now = time.monotonic()
+        for key, (future, client, deadline, operation) in list(self._flexible_feeder_requests.items()):
+            if now < deadline:
+                continue
+            del self._flexible_feeder_requests[key]
+            client.remove_pending_request(future)
+            self._server.send_event({
+                "type": "flexible_feeder_state", "operation": operation, "request_id": key[1],
+                "success": False, "available": False,
+                "message": ("供料器服务响应超时；触发结果未知，请先确认设备状态"
+                            if operation == "trigger" else "供料器状态查询超时"),
+            }, key[0])
 
     def _tool_power_command(self, client_id: str, message: dict[str, Any]) -> None:
         request_id = message["request_id"]
