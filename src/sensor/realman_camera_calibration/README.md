@@ -2,7 +2,7 @@
 
 左右腕相机分别运行 ChArUco eye-in-hand 标定，默认先右臂。每个会话固定一个臂、
 相机序列号、安装版本、光学帧及第一张有效样本的内参，不需要另一臂或相机在线。
-中臂不参与相机标定。单臂求解后可选择左右会话更新 `three_robots.yaml` 中的右臂布局。
+中臂不参与相机标定。单臂求解后，可在 Web 标定页选择左右腕会话，一次更新 `three_robots.yaml` 基座布局及 `camera_extrinsics.local.yaml` 中的两臂手眼外参。
 
 配置由根目录 `config/ros/camera_calibration.yaml` 管理。每次重装相机后修改该
 相机的 `mount_id` 并重新采样。一个会话内标定板必须相对所选基座保持静止，换臂

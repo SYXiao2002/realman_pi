@@ -38,9 +38,11 @@ from .calibration_math import (
     transform_matrix,
     verify_hand_eye,
 )
+from .atomic_config import write_config_files
+from .calibration_import import prepare_camera_extrinsics_update
 from .config import load_config
 from .input_health import classify_camera_input
-from .layout_update import update_layout_file
+from .layout_update import render_layout_update
 from .session import content_hash, restore_session, session_identity, write_manifest
 
 
@@ -548,6 +550,8 @@ class CameraCalibrationNode(Node):
             return response
         try:
             poses = {}
+            solved_by_arm = {}
+            result_files = {}
             for arm, session_id in (("l", request.left_session_id), ("r", request.right_session_id)):
                 result_path = self._session_directory(session_id) / "calibration_result.json"
                 result = json.loads(result_path.read_text(encoding="utf-8"))
@@ -581,12 +585,39 @@ class CameraCalibrationNode(Node):
                 if pose.shape != (4, 4) or not np.isfinite(pose).all():
                     raise ValueError(f"invalid {arm} base_to_board matrix")
                 poses[arm] = pose
+                solved_by_arm[arm] = result
+                result_files[arm] = result_path
             relative = poses["l"] @ np.linalg.inv(poses["r"])
-            backup = update_layout_file(self._layout_config_file, {"r": relative})
+            layout_text = render_layout_update(
+                self._layout_config_file.read_text(encoding="utf-8"), {"r": relative}
+            )
+            config_root = Path(os.environ.get(
+                "REALMAN_CONFIG_ROOT", str(self._layout_config_file.parent.parent)
+            )).expanduser().resolve()
+            extrinsics_path, extrinsics_text = prepare_camera_extrinsics_update(
+                config_root, solved_by_arm, result_files
+            )
+            backups = write_config_files({
+                self._layout_config_file: layout_text,
+                extrinsics_path: extrinsics_text,
+            })
             response.layout_updated = True
-            response.layout_backup_file = str(backup)
+            layout_backup = backups.get(self._layout_config_file)
+            hand_eye_backup = backups.get(extrinsics_path)
+            response.layout_backup_file = str(layout_backup or "")
             response.success = True
-            response.message = "right-arm layout updated; left/middle preserved; restart bringup to load base TF"
+            if layout_backup is None and hand_eye_backup is None:
+                response.message = (
+                    "selected layout and hand-eye calibrations are already active in config; "
+                    "existing backups retained; restart bringup only if base TF is stale"
+                )
+            else:
+                response.message = (
+                    "right-arm layout and left/right wrist-camera hand-eye extrinsics updated; "
+                    "left/middle layout preserved; backups: "
+                    f"layout={layout_backup or 'unchanged'}; "
+                    f"hand_eye={hand_eye_backup or 'unchanged'}; restart bringup to load base TF"
+                )
             self.get_logger().info(
                 f"{response.message}; l={request.left_session_id}, r={request.right_session_id}"
             )

@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import shutil
 import sys
 import threading
 import time
@@ -11,10 +12,11 @@ from types import MethodType, ModuleType, SimpleNamespace
 import cv2
 import numpy as np
 import pytest
+import yaml
 
 from realman_camera_calibration.calibration_math import make_charuco_board, transform_matrix
 from realman_camera_calibration.config import load_config
-from realman_camera_calibration.session import content_hash, write_manifest
+from realman_camera_calibration.session import content_hash, session_identity, write_manifest
 
 
 @pytest.fixture
@@ -278,3 +280,87 @@ def test_verify_rejects_a_session_that_is_not_tagged_for_verification(callback_n
     )
     assert not response.success
     assert "verification session" in response.message
+
+
+def test_selected_layout_sessions_also_import_both_hand_eye_extrinsics(
+    callback_node, node_module, monkeypatch, tmp_path,
+):
+    node, _ = callback_node
+    config_root = tmp_path / "config"
+    ros_root = config_root / "ros"
+    ros_root.mkdir(parents=True)
+    source_root = Path(__file__).parents[4]
+    shutil.copy2(source_root / "config/ros/grasp_profiles.yaml", ros_root / "grasp_profiles.yaml")
+    shutil.copy2(source_root / "config/ros/three_robots.yaml", ros_root / "three_robots.yaml")
+    monkeypatch.setenv("REALMAN_CONFIG_ROOT", str(config_root))
+    extrinsics_path = ros_root / "camera_extrinsics.local.yaml"
+    extrinsics_path.write_text(
+        "calibrations:\n  archived: {calibration_id: preserve-me}\n", encoding="utf-8"
+    )
+    layout_path = ros_root / "three_robots.yaml"
+    node._layout_config_file = layout_path
+    node._update_layout = MethodType(node_module.CameraCalibrationNode._update_layout, node)
+
+    result_paths = {}
+    results = {}
+    intrinsics = {"k": [100.0, 0.0, 50.0, 0.0, 100.0, 50.0, 0.0, 0.0, 1.0]}
+    for arm, session_id in (("l", "session-20261202T070400.125207Z"),
+                            ("r", "session-20261202T065336.105292Z")):
+        result_path = node._session_directory(session_id) / "calibration_result.json"
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        matrix = np.eye(4)
+        matrix[0, 3] = 0.1 if arm == "l" else 0.2
+        board = np.eye(4)
+        board[0, 3] = 0.0 if arm == "l" else 1.0
+        result = {
+            "schema_version": 1,
+            "session_id": session_id,
+            "arm_id": arm,
+            "identity": session_identity(node._config, arm),
+            "intrinsics": intrinsics,
+            "intrinsics_sha256": content_hash(intrinsics),
+            "board": node._config["board"],
+            "hand_eye": {arm: {
+                "sample_count": node._config["sampling"]["minimum_samples_per_arm"],
+                "mean_hand_eye_residual_m": 0.001,
+                "translation_spread_m": 0.001,
+                "rotation_spread_rad": 0.001,
+                "base_to_board": board.tolist(),
+                "tool_to_camera": matrix.tolist(),
+            }},
+        }
+        result["calibration_id"] = content_hash(result)
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        results[arm] = result
+        result_paths[arm] = result_path
+
+    def restore(directory, _config, arm):
+        result = json.loads((directory / "calibration_result.json").read_text())
+        return {
+            "identity": result["identity"],
+            "intrinsics_sha256": result["intrinsics_sha256"],
+        }, [{}] * result["hand_eye"][arm]["sample_count"]
+
+    monkeypatch.setattr(node_module, "restore_session", restore)
+    response = SimpleNamespace(
+        success=False, layout_updated=False, layout_backup_file="", left_session_id="",
+        right_session_id="", message="",
+    )
+    node_module.CameraCalibrationNode._update_layout(
+        node,
+        SimpleNamespace(
+            left_session_id=results["l"]["session_id"],
+            right_session_id=results["r"]["session_id"],
+        ),
+        response,
+    )
+
+    assert response.success and response.layout_updated, response.message
+    assert "hand-eye extrinsics updated" in response.message
+    written = yaml.safe_load(extrinsics_path.read_text(encoding="utf-8"))["calibrations"]
+    assert written["left_wrist"]["calibration_id"] == results["l"]["calibration_id"]
+    assert written["right_wrist"]["calibration_id"] == results["r"]["calibration_id"]
+    assert written["archived"]["calibration_id"] == "preserve-me"
+    assert np.isclose(written["right_wrist"]["T_flange_color"][0][3], 0.2)
+    assert layout_path.with_suffix(".yaml.bak").is_file()
+    assert extrinsics_path.with_suffix(".yaml.bak").is_file()
