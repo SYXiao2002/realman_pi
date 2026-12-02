@@ -81,7 +81,12 @@ def test_screening_checks_eight_rolls_and_keeps_unknown_collision_marked():
             self.calls += 1
             joints = [0.] * 6
             if self.calls % 2 == 0:
-                joints[0] = [40., 5., 30., 20., 10., 25., 35., 45.][self.calls // 2 - 1]
+                joints = [
+                    [2., 0., 0., 0., 0., 0.], [0., 3., 0., 0., 0., 0.],
+                    [1., 0., 0., 0., 0., 0.], [0., 4., 0., 0., 0., 0.],
+                    [0., 5., 0., 0., 0., 0.], [0., 6., 0., 0., 0., 0.],
+                    [0., 7., 0., 0., 0., 0.], [0., 8., 0., 0., 0., 0.],
+                ][self.calls // 2 - 1]
             return {"checked": True, "reachable": True, "valid_solution_count": 1,
                     "joint_solution_degrees": joints, "reason": None}
 
@@ -91,13 +96,16 @@ def test_screening_checks_eight_rolls_and_keeps_unknown_collision_marked():
         collision_config=collision, ik_port=ik, T_flange_tcp=np.eye(4),
         joint_reference_degrees=[0.] * 6,
         joint_limits_degrees=([-180.] * 6, [180.] * 6),
-        selection_config={"maximum_down_angle_deg": 60., "joint_travel_weights": [1.] * 6},
+        selection_config={"maximum_down_angle_deg": 60.,
+                          "joint_travel_weights": [10., 1., 1., 1., 1., 1.]},
         base_frame="r/base_link")
 
     assert discarded == []
     assert len(grasps) == 1
     assert ik.calls == 16  # Eight local-Z rolls, each needs contact and prepare IK.
     assert grasps[0]["roll_degrees"] == 45
+    # Roll 90 has less unweighted travel (1 degree), but roll 45 wins under weights [10, 1, ...].
+    assert grasps[0]["joint_travel_score_deg"] == pytest.approx(3.)
     assert grasps[0]["suction_collision"]["status"] == "unknown"
     assert grasps[0]["workspace_valid"] is True
 
