@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from pose6d.suction_screening import (
     classify_wapr_results,
@@ -38,6 +39,16 @@ def test_roll_generation_preserves_contact_origin_and_suction_axis():
     np.testing.assert_allclose(rolled[:3, 3], contact[:3, 3])
     np.testing.assert_allclose(rolled[:3, 2], contact[:3, 2])
     np.testing.assert_allclose(rolled[:3, :3].T @ rolled[:3, :3], np.eye(3), atol=1e-8)
+
+
+def test_empty_suction_annotation_is_reported_as_the_rejected_stage():
+    obs, motion, suction, collision, _ = _screening_inputs()
+    _, discarded = screen_suction_grasps(
+        obs, np.eye(4), {"grasps": []}, motion_config=motion, suction=suction,
+        collision_config=collision, ik_port=object(), T_flange_tcp=np.eye(4),
+        joint_reference_degrees=[0.] * 6, joint_limits_degrees=([-180.] * 6, [180.] * 6),
+        selection_config={})
+    assert discarded == [{"grasp_id": "*", "status": "deprecated", "reason": "NO_SUCTION_ANNOTATIONS"}]
 
 
 def test_selection_config_defaults_to_sdk_equal_joint_weights():
@@ -109,6 +120,7 @@ def test_down_angle_rejects_annotation_before_collision_or_ik():
 
     assert grasps == []
     assert discarded[0]["reason"] == "DOWN_ANGLE_EXCEEDED"
+    assert discarded[0]["down_angle_deg"] > discarded[0]["maximum_down_angle_deg"] == 60.
 
 
 def test_confirmed_collision_rejects_candidate_before_any_ik(monkeypatch):
@@ -132,3 +144,61 @@ def test_confirmed_collision_rejects_candidate_before_any_ik(monkeypatch):
     assert grasps == []
     assert discarded[0]["reason"] == "SUCTION_PATH_COLLISION"
     assert discarded[0]["suction_collision"]["reason"] == "hit"
+
+
+@pytest.mark.parametrize("checked,reason,expected", [
+    (False, "SDK_UNAVAILABLE", "SUCTION_CHECK_UNAVAILABLE"),
+    (False, "SDK_ERROR", "SUCTION_CHECK_UNAVAILABLE"),
+    (True, "SDK_NO_SOLUTION", "NO_ROLL_WITH_CONTACT_AND_PREPARE_IK"),
+])
+def test_unknown_ik_is_distinct_from_confirmed_no_solution(checked, reason, expected):
+    obs, motion, suction, collision, annotation = _screening_inputs()
+    obs["depth_m"][:] = 0
+    from types import SimpleNamespace
+    ik = SimpleNamespace(solve_preferred=lambda *args: {"checked": checked, "reachable": False if checked else None,
+                                                       "reason": reason})
+    grasps, discarded = screen_suction_grasps(
+        obs, np.eye(4), annotation, motion_config=motion, suction=suction,
+        collision_config=collision, ik_port=ik, T_flange_tcp=np.eye(4),
+        joint_reference_degrees=[0.] * 6, joint_limits_degrees=([-180.] * 6, [180.] * 6),
+        selection_config={})
+    assert not grasps and discarded[0]["reason"] == expected
+    if expected == "NO_ROLL_WITH_CONTACT_AND_PREPARE_IK":
+        assert discarded[0]["roll_rejections"]["contact_ik_unreachable_rolls"] == list(range(0, 360, 45))
+
+
+def test_unavailable_ik_reports_which_roll_and_endpoint_check_failed():
+    obs, motion, suction, collision, annotation = _screening_inputs()
+    obs["depth_m"][:] = 0
+    calls = 0
+    roll_index = 0
+    checking_prepare = False
+
+    class FakeIk:
+        def solve_preferred(self, *_args):
+            nonlocal calls, roll_index, checking_prepare
+            calls += 1
+            roll_degrees = roll_index * 45
+            if not checking_prepare and roll_degrees % 90 == 45:
+                checking_prepare = True
+                return {"checked": True, "reachable": True}
+            if checking_prepare:
+                checking_prepare = False
+                roll_index += 1
+                stage = "PREPARE"
+            else:
+                roll_index += 1
+                stage = "CONTACT"
+            return {"checked": False, "reachable": None, "reason": f"{stage}_SDK_UNAVAILABLE"}
+
+    _, discarded = screen_suction_grasps(
+        obs, np.eye(4), annotation, motion_config=motion, suction=suction,
+        collision_config=collision, ik_port=FakeIk(), T_flange_tcp=np.eye(4),
+        joint_reference_degrees=[0.] * 6, joint_limits_degrees=([-180.] * 6, [180.] * 6),
+        selection_config={})
+
+    assert discarded[0]["reason"] == "SUCTION_CHECK_UNAVAILABLE"
+    failures = discarded[0]["check_failures"]
+    assert failures[0] == {"stage": "contact_ik", "roll_degrees": 0, "reason": "CONTACT_SDK_UNAVAILABLE"}
+    assert failures[1] == {"stage": "prepare_ik", "roll_degrees": 45, "reason": "PREPARE_SDK_UNAVAILABLE"}
+    assert discarded[0]["roll_rejections"]["prepare_workspace_invalid_rolls"] == []

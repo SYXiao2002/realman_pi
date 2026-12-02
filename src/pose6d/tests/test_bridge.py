@@ -79,6 +79,20 @@ def test_capture_reports_missing_rgbd_inputs_separately_from_joint_motion():
         PoseBridge.capture(bridge)
 
 
+def test_capture_rejects_depth_buffered_before_post_agitation_capture(monkeypatch):
+    monkeypatch.setattr("pose6d_bridge.node.GraspBridge.stopped", lambda *args: True)
+    color = stamped(Image(), 10_005_000_000)
+    depth = stamped(Image(), 9_995_000_000)
+    bridge = SimpleNamespace(
+        capture_settings={"capture_timeout_sec": .02}, lock=threading.Lock(),
+        inputs={"color": [color], "depth": [depth], "color_info": [color], "depth_info": [depth],
+                "joints": [JointState(position=[0.] * 6)]},
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=10_000_000_000)),
+    )
+    with pytest.raises(TimeoutError, match="new depth image"):
+        PoseBridge.capture(bridge)
+
+
 def test_vision_timing_log_is_host_readable(tmp_path):
     bridge = SimpleNamespace(vision_log=tmp_path / "pose6d_vision" / "timings.jsonl",
                              vision_log_lock=threading.Lock())
@@ -329,7 +343,7 @@ def test_batch_infer_gates_reliability_before_screening_and_keeps_unknown_collis
         models={"eu_plug": {"model_sha256": "hash", "annotation": annotation,
                             "suction_enabled": True, "mesh_path": mesh}},
         settings={"ws_uri": "ws://test", "connect_timeout_sec": 1, "inference_timeout_sec": 1,
-                  "wapr_reliability": {"minimum_within_group": 10.0}},
+                  "wapr_reliability": {"minimum_within_group": 10.0}, "suction": {}},
         motion_config={"enabled": True}, profile={"base_frame": "r/base_link"},
         motion_port=SimpleNamespace(controller_joint_limits=lambda: ([-180.] * 6, [180.] * 6)),
         analytic_ik_port=object(), ik_flange_tcp=np.eye(4),
@@ -543,7 +557,7 @@ def test_continuous_fault_status_keeps_watchdog_cause_and_failed_stage():
         segment=lambda *_args, **_kwargs: {"type": "pose6d_instances", "observation_id": "obs",
                                            "detections": [{"status": "ok", "valid_depth_pixels": 4}]},
         batch_infer=lambda *_args: {"type": "pose6d_batch_result", "results": [{
-            "status": "ok", "pose_reliable": True, "suction_ready": True,
+            "status": "ok", "pose_reliable": True, "suction_ready": True, "selection_status": "eligible",
             "suction_grasp_id": "g1", "instance_id": "instance", "screening_status": "pass_screening",
             "T_camera_object": np.eye(4).tolist(),
         }]},

@@ -1,6 +1,7 @@
 """ROS action boundary tests use fake futures and never connect to robot services."""
 
 from types import SimpleNamespace
+import json
 import time
 
 import pytest
@@ -118,6 +119,23 @@ def port(monkeypatch, action, timeout=.03, selectable_tool_names=()):
     config = {"service_timeout_sec": timeout, "timeout_sec": .1, "velocity_percent": 7}
     return MotionRosPort(Node(stop), "r", config, {"cup_diameter_m": .01},
                          selectable_tool_names=selectable_tool_names), stop
+
+
+@pytest.mark.parametrize("position,voltage,allowed", [(0., 0, True), (1., 0, False), (0., 24, False)])
+def test_feeder_guard_requires_stationary_home_and_power_off(position, voltage, allowed):
+    adapter = SimpleNamespace(
+        config={"home_joint_degrees": [0.] * 6, "joint_tolerance_deg": .25},
+        context=lambda: {}, _joint_vector=MotionRosPort._joint_vector,
+        _settled_joints=lambda: __import__("numpy").deg2rad([position, 0, 0, 0, 0, 0]),
+        tool_power_status=object(),
+        _service=lambda *a, **kw: Trigger.Response(success=True, message=json.dumps({
+            "available": True, "voltage_v": voltage})),
+    )
+    if allowed:
+        MotionRosPort.assert_feeder_clear(adapter)
+    else:
+        with pytest.raises(ValueError, match="柔振前"):
+            MotionRosPort.assert_feeder_clear(adapter)
 
 
 def delayed_client(monkeypatch, response, delay):

@@ -416,7 +416,11 @@ class MotionController:
             if self.inflight.locked():
                 raise ValueError("motion busy; cannot close the session yet")
             session_id = session["id"]
+            session["closing"] = True
         if not self._release_if_drained(session_id):
+            with self.lock:
+                if self.session is session:
+                    session["closing"] = False
             raise ValueError("motion lease release is not confirmed")
         with self.lock:
             if self.session is None or self.session["id"] != session_id:
@@ -447,18 +451,25 @@ class MotionController:
             session["tool_power"] = {**power, "success": True}
         feedback(self.status())
 
-    def _guard(self):
+    def _guard(self, expected_session=None):
+        with self.lock:
+            session = self.session
+            if expected_session is not None and (session is not expected_session or session.get("closing")):
+                return False
         if self.cancel.is_set():
             with self.lock:
                 cancel_reason = self.cancel_reason
             suffix = f": {cancel_reason}" if cancel_reason else ""
             raise ValueError(f"session stopped; infer again{suffix}")
-        session = self.session
         context = self.port.context()
+        with self.lock:
+            if expected_session is not None and (self.session is not session or session.get("closing")):
+                return False
         if session and context != session.get("context"):
             raise ValueError("robot coordinate/tool context changed during motion; session blocked")
         if session and session.get("token"):
             self.port.validate(session["token"])
+        return True
 
     def _execute(self, actual, target, feedback, command="movel", velocity_percent=None,
                  finish=True, check_path=True):
@@ -594,16 +605,30 @@ class MotionController:
             return None
         with self.lock:
             session = self.session
-            if session is None:
+            # A newly created session has no token while ACQUIRE is in flight.
+            # Do not query/reconcile it from the watchdog or inspect a closing lease.
+            if session is None or not session.get("token") or session.get("closing"):
                 return None
+            token = session["token"]
         try:
-            self._guard()
-            if session["token"] and self.clock() - self.renew_at >= self.config["lease_ttl_sec"] / 3:
-                self.port.renew(session["token"], self.config["lease_ttl_sec"])
-                self.renew_at = self.clock()
+            # Renew before a potentially slow read-only STATUS consumes the
+            # remaining TTL. Service deadlines stay unchanged and commands are not retried.
+            if self.clock() - self.renew_at >= self.config["lease_ttl_sec"] / 3:
+                self.port.renew(token, self.config["lease_ttl_sec"])
+                with self.lock:
+                    if self.session is not session or session.get("closing") or session.get("token") != token:
+                        return None
+                    self.renew_at = self.clock()
+            if not self._guard(expected_session=session):
+                return None
         except Exception as exc:
             detail = "watchdog validation failed: " + self._exception_detail(exc)
             with self.lock:
+                # Remote replies can arrive after close/release and even after
+                # the next cycle starts. Only the session/token checked may fail.
+                if (self.session is not session or session.get("closing")
+                        or session.get("token") != token):
+                    return None
                 if not self.cancel_reason:
                     self.cancel_reason = detail
                 self.reason = self.cancel_reason
@@ -612,10 +637,11 @@ class MotionController:
             except Exception as stop_exc:
                 # Preserve both the trigger and any failure to interrupt/release.
                 with self.lock:
-                    self.reason = (
-                        f"{self.cancel_reason}; stopping motion failed: "
-                        f"{self._exception_detail(stop_exc)}"
-                    )
+                    if self.session is session:
+                        self.reason = (
+                            f"{self.cancel_reason}; stopping motion failed: "
+                            f"{self._exception_detail(stop_exc)}"
+                        )
             return exc
         return None
 

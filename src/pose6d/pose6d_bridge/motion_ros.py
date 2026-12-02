@@ -534,6 +534,23 @@ class MotionRosPort:
             raise ValueError("TCP readback does not match fresh stationary joint feedback")
         return rigid(from_pose(response.pose_position_m, response.pose_quaternion_wxyz))
 
+    def assert_feeder_clear(self):
+        """Read-only guard while the caller owns the arm's task lease."""
+        self.context()
+        configured_home = self.config.get("home_joint_degrees")
+        home = self.initial_joints() if configured_home is None else self._joint_vector(configured_home)
+        actual = np.rad2deg(self._settled_joints())
+        if np.max(np.abs(actual - home)) > self.config.get("joint_tolerance_deg", .25):
+            raise ValueError("柔振前机械臂必须停稳在初始姿态；未自动移动机械臂")
+        response = self._service(self.tool_power_status, Trigger.Request(), read_only=True)
+        try:
+            state = json.loads(response.message)
+        except (TypeError, ValueError) as error:
+            raise ValueError("柔振前无法确认吸盘关闭") from error
+        if (not response.success or not isinstance(state, dict)
+                or state.get("available") is not True or state.get("voltage_v") != 0):
+            raise ValueError("柔振前必须确认吸盘关闭（0 V）")
+
     @staticmethod
     def _joint_vector(values):
         joints = np.asarray(values, dtype=float)

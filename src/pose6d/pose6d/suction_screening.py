@@ -87,6 +87,9 @@ def screen_suction_grasps(obs, T_camera_object, annotation, *, motion_config, su
     selected candidate; an explicit collision removes the annotation candidate.
     """
     selection = validate_suction_selection_config(selection_config)
+    annotated_grasps = (annotation or {}).get("grasps", [])
+    if not annotated_grasps:
+        return [], [_discard("*", "NO_SUCTION_ANNOTATIONS")]
     minimum_joints, maximum_joints = joint_limits_degrees
     minimum_joints = np.asarray(minimum_joints, dtype=np.float64)
     maximum_joints = np.asarray(maximum_joints, dtype=np.float64)
@@ -105,7 +108,7 @@ def screen_suction_grasps(obs, T_camera_object, annotation, *, motion_config, su
     contact_tcp = configured_transform(motion_config["T_contact_tcp"])
     selected, discarded = [], []
 
-    for grasp in (annotation or {}).get("grasps", []):
+    for grasp in annotated_grasps:
         grasp_id = grasp.get("grasp_id", "")
         if grasp.get("status") == "deprecated":
             discarded.append(_discard(grasp_id, "ANNOTATION_DEPRECATED"))
@@ -121,12 +124,14 @@ def screen_suction_grasps(obs, T_camera_object, annotation, *, motion_config, su
             continue
 
         if down_angle > selection["maximum_down_angle_deg"]:
-            discarded.append(_discard(grasp_id, "DOWN_ANGLE_EXCEEDED", down_angle_deg=down_angle))
+            discarded.append(_discard(grasp_id, "DOWN_ANGLE_EXCEEDED", down_angle_deg=down_angle,
+                                      maximum_down_angle_deg=selection["maximum_down_angle_deg"]))
             continue
         assessment = assess_prepare_pose(T_base_camera, prepared_contact, prepared_tcp,
                                          motion_config, suction)
         if assessment.get("workspace_valid") is not True:
             discarded.append(_discard(grasp_id, "PREPARE_WORKSPACE_INVALID",
+                                      workspace_valid=assessment.get("workspace_valid"),
                                       workspace_reason=assessment.get("workspace_reason")))
             continue
 
@@ -135,7 +140,13 @@ def screen_suction_grasps(obs, T_camera_object, annotation, *, motion_config, su
             discarded.append(_discard(grasp_id, "SUCTION_PATH_COLLISION", suction_collision=collision))
             continue
 
-        roll_candidates = []
+        roll_candidates, check_errors, check_failures = [], [], []
+        roll_rejections = {
+            "prepare_workspace_invalid_rolls": [],
+            "contact_ik_unreachable_rolls": [],
+            "prepare_ik_unreachable_rolls": [],
+            "invalid_ik_joint_solution_rolls": [],
+        }
         for roll_degrees in range(0, 360, 45):
             rolled_contact = rotate_contact_about_local_z(contact, roll_degrees)
             suction_tcp = tcp_target(rolled_contact, normal, -contact_offset, contact_tcp)
@@ -144,21 +155,38 @@ def screen_suction_grasps(obs, T_camera_object, annotation, *, motion_config, su
             rolled_assessment = assess_prepare_pose(T_base_camera, rolled_prepare_contact,
                                                     rolled_prepare_tcp, motion_config, suction)
             if rolled_assessment.get("workspace_valid") is not True:
+                roll_rejections["prepare_workspace_invalid_rolls"].append(roll_degrees)
                 continue
             suction_ik = ik_port.solve_preferred(
                 T_base_camera, suction_tcp, T_flange_tcp, q_ref.tolist(),
                 minimum_joints.tolist(), maximum_joints.tolist(), weights.tolist())
-            if suction_ik.get("checked") is not True or suction_ik.get("reachable") is not True:
+            if suction_ik.get("checked") is not True or type(suction_ik.get("reachable")) is not bool:
+                reason = suction_ik.get("reason") or "CONTACT_IK_UNAVAILABLE"
+                check_errors.append(reason)
+                check_failures.append({"stage": "contact_ik", "roll_degrees": roll_degrees,
+                                       "reason": reason})
+                continue
+            if suction_ik.get("reachable") is not True:
+                roll_rejections["contact_ik_unreachable_rolls"].append(roll_degrees)
                 continue
             prepare_ik = ik_port.solve_preferred(
                 T_base_camera, rolled_prepare_tcp, T_flange_tcp, q_ref.tolist(),
                 minimum_joints.tolist(), maximum_joints.tolist(), weights.tolist())
-            if prepare_ik.get("checked") is not True or prepare_ik.get("reachable") is not True:
+            if prepare_ik.get("checked") is not True or type(prepare_ik.get("reachable")) is not bool:
+                reason = prepare_ik.get("reason") or "PREPARE_IK_UNAVAILABLE"
+                check_errors.append(reason)
+                check_failures.append({"stage": "prepare_ik", "roll_degrees": roll_degrees,
+                                       "reason": reason})
+                continue
+            if prepare_ik.get("reachable") is not True:
+                roll_rejections["prepare_ik_unreachable_rolls"].append(roll_degrees)
                 continue
             try:
                 travel_score = weighted_joint_travel(
                     prepare_ik["joint_solution_degrees"], q_ref, weights)
             except (KeyError, TypeError, ValueError):
+                check_errors.append("INVALID_IK_JOINT_SOLUTION")
+                roll_rejections["invalid_ik_joint_solution_rolls"].append(roll_degrees)
                 continue
             tangent = rolled_contact[:3, 0]
             roll_candidates.append({
@@ -186,7 +214,14 @@ def screen_suction_grasps(obs, T_camera_object, annotation, *, motion_config, su
             })
 
         if not roll_candidates:
-            discarded.append(_discard(grasp_id, "NO_ROLL_WITH_CONTACT_AND_PREPARE_IK"))
+            if check_errors:
+                discarded.append(_discard(grasp_id, "SUCTION_CHECK_UNAVAILABLE",
+                                          check_errors=sorted(set(check_errors)),
+                                          check_failures=check_failures,
+                                          roll_rejections=roll_rejections))
+            else:
+                discarded.append(_discard(grasp_id, "NO_ROLL_WITH_CONTACT_AND_PREPARE_IK",
+                                          roll_rejections=roll_rejections))
             continue
         selected.append(min(roll_candidates, key=lambda item: item["joint_travel_score_deg"]))
     return selected, discarded

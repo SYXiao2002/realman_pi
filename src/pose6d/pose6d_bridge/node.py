@@ -33,7 +33,7 @@ from grasp_bridge.profiles import camera_identity, default_config_root, load_pro
 from grasp_bridge.rgbd import image_array, rectify_color, register_depth, validate_timing
 from grasp_protocol.wire import MAX_MESSAGE_BYTES, packb, unpackb
 from pose6d.geometry import configured_transform, suction_pose, tcp_target
-from pose6d.continuous import MissedTargetCooldown
+from pose6d.continuous import MissedTargetCooldown, batch_rejection_summary, no_candidate_action
 from pose6d.motion import MotionController, validate_config
 from pose6d.observation import ObservationStore
 from pose6d.scoring import assess_prepare_pose
@@ -41,11 +41,17 @@ from pose6d.suction_collision import check_suction_path
 from pose6d.suction_screening import (classify_wapr_results, screen_suction_grasps,
                                       validate_suction_selection_config)
 from .motion_ros import MotionRosPort
+from .motion_io import MotionIoRuntime
 from .native_ik import NativeIkSdkPort, tcp_targets
+from .feeder_ros import FeederRosPort
 
 WEB_EVENT_LIMIT = 8 * 1024 * 1024
 VISION_LOG_MAX_BYTES = 10 * 1024 * 1024
 VISION_LOG_BACKUPS = 5
+
+
+class CandidateCheckUnavailable(ValueError):
+    """An empty candidate set is caused by unavailable checks/configuration."""
 
 
 def validate_continuous_config(config):
@@ -64,6 +70,21 @@ def validate_continuous_config(config):
         value = result[key]
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
             raise ValueError(f"{key} must be positive and finite")
+    agitation = config.get("agitation", {})
+    if not isinstance(agitation, dict):
+        raise ValueError("continuous_suction.agitation must be a mapping")
+    agitation = {"enabled": False, "settle_sec": .5, "maximum_consecutive": 3,
+                 "service_timeout_sec": 3.0, **agitation}
+    if type(agitation["enabled"]) is not bool:
+        raise ValueError("agitation.enabled must be boolean")
+    if type(agitation["maximum_consecutive"]) is not int or agitation["maximum_consecutive"] < 1:
+        raise ValueError("agitation.maximum_consecutive must be a positive integer")
+    for key in ("settle_sec", "service_timeout_sec"):
+        value = agitation[key]
+        if (type(value) not in (int, float) or not math.isfinite(value)
+                or value < 0 or (key == "service_timeout_sec" and value == 0)):
+            raise ValueError(f"agitation.{key} has an invalid duration")
+    result["agitation"] = agitation
     return result
 
 
@@ -165,8 +186,13 @@ class PoseBridge(Node):
         self.listener = TransformListener(self.tf, self)
         self.events = self.create_publisher(String, "~/events", 10)
         self.command = self.create_subscription(String, "~/command", self.handle_command, 10)
+        # RGB-D fragmentation can fill a small UDP socket and delay reliable
+        # service replies. The control node uses its own Context/participant.
+        self.motion_io = MotionIoRuntime()
+        self.feeder_port = FeederRosPort(
+            self.motion_io.node, self.continuous_config["agitation"]["service_timeout_sec"])
         self.motion_port = MotionRosPort(
-            self, self.profile["arm"], self.motion_config, self.settings["suction"],
+            self.motion_io.node, self.profile["arm"], self.motion_config, self.settings["suction"],
             state_timeout_sec=self.capture_settings["maximum_joint_state_age_sec"],
             settle_sec=self.capture_settings["settle_sec"],
             max_joint_velocity_rad_sec=self.capture_settings["maximum_joint_velocity_rad_sec"],
@@ -184,6 +210,12 @@ class PoseBridge(Node):
         self.motion_watchdog.start()
         self.frame_timer = self.create_timer(.2, self.publish_frames)
         self.get_logger().info("pose6d bridge ready")
+
+    def destroy_node(self):
+        self.continuous_stop.set()
+        self.motion_stop.set()
+        self.motion_io.close()
+        return super().destroy_node()
 
     def publish_frames(self):
         """Read-only display telemetry; never calls the motion/settle pipeline."""
@@ -336,7 +368,8 @@ class PoseBridge(Node):
                    "cycle": 0, "success_count": 0, "miss_count": 0, "empty_count": 0,
                    "message": "持续吸取已启动", "target_instance_id": "", "worker": None,
                    "failed_stage": "", "failed_cycle": 0, "error_type": "",
-                   "motion_cancel_reason": ""}
+                   "motion_cancel_reason": "", "agitation_count": 0,
+                   "consecutive_agitations": 0, "candidate_reason": ""}
             with self.continuous_lock:
                 self.continuous_stop.clear()
                 self.continuous_run = run
@@ -358,7 +391,8 @@ class PoseBridge(Node):
             key: run.get(key) for key in ("run_id", "state", "cycle", "success_count", "miss_count",
                                           "empty_count", "message", "stage", "target_instance_id",
                                           "cooled_count", "last_error", "error_type", "failed_stage",
-                                          "failed_cycle", "motion_cancel_reason") if key in run
+                                          "failed_cycle", "motion_cancel_reason", "agitation_count",
+                                          "consecutive_agitations", "candidate_reason", "agitation_pulse_ms") if key in run
         }}
 
     def _continuous_update(self, run, *, emit=True, **fields):
@@ -394,6 +428,61 @@ class PoseBridge(Node):
                 raise ValueError("continuous suction run identity mismatch")
         self.request_continuous_stop(command.get("client_id", ""))
 
+    def agitate_continuous(self, run):
+        """One fixed-duration pulse, followed by a fresh-scene boundary."""
+        config = self.continuous_config["agitation"]
+        if self.continuous_stop.is_set():
+            return False
+        if run.get("consecutive_agitations", 0) >= config["maximum_consecutive"]:
+            raise ValueError(f"连续柔振 {config['maximum_consecutive']} 次后仍无合适位姿，请检查物料")
+        motion = self.motion.status()
+        if motion.get("session_id") or motion.get("lease_retained"):
+            raise ValueError("柔振前仍有未关闭的运动会话")
+        self._continuous_update(run, stage="agitation_check", message="有物料但无合适位姿，检查柔振条件")
+        read_timeout = self.motion_config.get("read_service_timeout_sec", self.motion_config["service_timeout_sec"])
+        ttl = max(self.motion_config["lease_ttl_sec"], self.motion_config["timeout_sec"] +
+                  2 * read_timeout + 2 * config["service_timeout_sec"] + 2)
+        token = self.motion_port.acquire(f"pose6d-agitation:{run['run_id']}", ttl)
+        try:
+            self.motion_port.assert_feeder_clear()
+            self.motion_port.renew(token, ttl)
+            if self.continuous_stop.is_set():
+                return False
+            self.motion.invalidate_review(run["client_id"])
+            self.store.clear()
+            self._continuous_update(run, stage="agitating", message="有物料但无合适位姿，触发柔振")
+            try:
+                response = self.feeder_port.trigger(self.continuous_stop)
+            except InterruptedError:
+                if self.continuous_stop.is_set():
+                    return False
+                raise
+            pulse_sec = response["pulse_ms"] / 1000
+            run["agitation_count"] = run.get("agitation_count", 0) + 1
+            run["consecutive_agitations"] = run.get("consecutive_agitations", 0) + 1
+            self._continuous_update(run, stage="agitating", agitation_pulse_ms=response["pulse_ms"],
+                                    message=f"已发送第 {run['agitation_count']} 次柔振（{response['pulse_ms']} ms）")
+            pulse_end = time.monotonic() + pulse_sec
+            next_renew = time.monotonic() + ttl / 3
+            while time.monotonic() < pulse_end:
+                if time.monotonic() >= next_renew:
+                    self.motion_port.renew(token, ttl)
+                    next_renew = time.monotonic() + ttl / 3
+                # Stop does not retract a sent pulse. Finish its timing before
+                # releasing the arm lease, then skip the next capture.
+                time.sleep(min(.05, max(0., pulse_end - time.monotonic())))
+            self._continuous_update(run, stage="agitation_settling",
+                                    message=f"柔振已结束，等待物料稳定 {config['settle_sec']:g} 秒")
+            settle_end = time.monotonic() + config["settle_sec"]
+            while not self.continuous_stop.is_set() and time.monotonic() < settle_end:
+                if time.monotonic() >= next_renew:
+                    self.motion_port.renew(token, ttl)
+                    next_renew = time.monotonic() + ttl / 3
+                self.continuous_stop.wait(min(.05, max(0., settle_end - time.monotonic())))
+            return True
+        finally:
+            self.motion_port.release(token)
+
     def run_continuous(self, run):
         client, request_id, object_id = run["client_id"], run["request_id"], run["object_id"]
         cooldown = MissedTargetCooldown(
@@ -406,7 +495,7 @@ class PoseBridge(Node):
             while not self.continuous_stop.is_set():
                 cycle = run["cycle"] + 1
                 self._continuous_update(run, cycle=cycle, stage="capture", target_instance_id="",
-                                        cooled_count=0, last_error="", message=f"第 {cycle} 轮：采集新帧")
+                                        cooled_count=0, last_error="", candidate_reason="", message=f"第 {cycle} 轮：采集新帧")
                 try:
                     self.motion.invalidate_review(client)
                     capture = self.capture(object_id)
@@ -434,7 +523,18 @@ class PoseBridge(Node):
                                             message=f"第 {cycle} 轮：WAPR batch 解算 {len(valid_instances)} 个实例")
                     batch = self.batch_infer({"observation_id": observation_id, "object_id": object_id}, client)
                     self.emit(client, request_id, {**batch, "run_id": run["run_id"], "cycle": cycle})
+                    observation = self.store.get(observation_id)
+                    eligible, cooled_count = cooldown.filter_batch(
+                        batch.get("results", []), observation.get("T_base_camera"), cycle)
+                    candidate_action = no_candidate_action(batch.get("results", []), cooled_count) if not eligible else "pick"
+                    if candidate_action == "unavailable":
+                        raise CandidateCheckUnavailable(
+                            f"吸取检查/配置不可用，未触发柔振；{batch_rejection_summary(batch.get('results', []))}")
+                    if candidate_action == "retry":
+                        raise ValueError("WAPR 位姿结果失败或不完整，重新采集；未触发柔振")
                     consecutive_service_failures = 0
+                except CandidateCheckUnavailable:
+                    raise
                 except Exception as exc:
                     consecutive_service_failures += 1
                     self._continuous_update(
@@ -447,18 +547,25 @@ class PoseBridge(Node):
                     self.continuous_stop.wait(self.continuous_config["service_retry_wait_sec"])
                     continue
 
-                observation = self.store.get(observation_id)
-                eligible, cooled_count = cooldown.filter_batch(
-                    batch.get("results", []), observation.get("T_base_camera"), cycle)
                 run["cooled_count"] = cooled_count
                 if not eligible:
                     run["empty_count"] += 1
                     message = (f"第 {cycle} 轮：{cooled_count} 个可吸目标处于失败冷却期，等待重新采集"
-                               if cooled_count else f"第 {cycle} 轮：没有通过可靠性和吸取可用性筛选的 WAPR 位姿，等待重新采集")
-                    self._continuous_update(run, stage="no_candidate", message=message)
+                               if cooled_count else
+                               f"第 {cycle} 轮：没有可选目标；{batch_rejection_summary(batch.get('results', []))}；等待重新采集")
+                    self._continuous_update(run, stage="no_candidate", candidate_reason=candidate_action, message=message)
+                    agitation = self.continuous_config.get("agitation", {})
+                    if candidate_action == "agitate" and agitation.get("enabled") is True:
+                        if self.agitate_continuous(run):
+                            cooldown = MissedTargetCooldown(
+                                cycles=self.continuous_config["miss_cooldown_cycles"],
+                                distance_m=self.continuous_config["miss_cooldown_distance_m"],
+                            )
+                        continue
                     self.continuous_stop.wait(self.continuous_config["empty_scene_wait_sec"])
                     continue
 
+                run["consecutive_agitations"] = 0
                 selected = self.continuous_rng.choice(eligible)
                 instance_id = selected["instance_id"]
                 grasp_id = selected["suction_grasp_id"]
@@ -475,8 +582,8 @@ class PoseBridge(Node):
                 self.emit(client, request_id, {**pose_result, "run_id": run["run_id"], "cycle": cycle})
                 self._continuous_update(run, stage="prepare", message=f"第 {cycle} 轮：移动到吸取准备位")
 
-                def feedback(event):
-                    self.emit(client, request_id, {**event, "run_id": run["run_id"], "cycle": cycle})
+                def feedback(event, current_cycle=cycle):
+                    self.emit(client, request_id, {**event, "run_id": run["run_id"], "cycle": current_cycle})
 
                 prepared = self.motion.prepare({
                     "client_id": client, "observation_id": observation_id,
@@ -803,6 +910,8 @@ class PoseBridge(Node):
                     raise ValueError("waiting for a new image")
                 depth, ci, di = [min(streams[k], key=lambda item: abs(stamp_ns(item) - stamp))
                                  for k in ("depth", "color_info", "depth_info")]
+                if stamp_ns(depth) < not_before:
+                    raise ValueError("waiting for a new depth image")
                 validate_timing([stamp_ns(item) for item in (color, depth, ci, di)], now,
                                 skew_sec=self.capture_settings["maximum_pair_skew_sec"],
                                 age_sec=self.capture_settings["maximum_capture_age_sec"])
@@ -1423,9 +1532,15 @@ class PoseBridge(Node):
                     entry["suction_block_reason"] = "WAPR 位姿低于可靠性阈值，已淘汰"
                 elif not may_screen:
                     entry["selection_status"] = "unavailable"
-                    entry["selection_reason"] = ("SUCTION_ANNOTATION_UNAVAILABLE" if annotation is None or not suction_enabled
-                                                  else "SUCTION_MOTION_DISABLED")
-                    entry["suction_block_reason"] = "吸盘标注或运动配置不可用"
+                    if annotation is None:
+                        entry["selection_reason"] = "SUCTION_ANNOTATION_UNAVAILABLE"
+                        entry["suction_block_reason"] = "该模型没有吸盘接触标注"
+                    elif not suction_enabled:
+                        entry["selection_reason"] = "SUCTION_DISABLED_FOR_MODEL"
+                        entry["suction_block_reason"] = "该模型配置已禁用吸取"
+                    else:
+                        entry["selection_reason"] = "SUCTION_MOTION_DISABLED"
+                        entry["suction_block_reason"] = "吸取运动配置未启用"
                 elif joint_limits is None:
                     entry["selection_status"] = "unavailable"
                     entry["selection_reason"] = "CONTROLLER_SOFT_LIMITS_UNAVAILABLE"
@@ -1459,9 +1574,12 @@ class PoseBridge(Node):
                         entry["suction_collision_status"] = ready["suction_collision"]["status"]
                         entry["suction_collision_reason"] = ready["suction_collision"].get("reason")
                     else:
-                        entry["selection_status"] = "no_candidate"
-                        entry["selection_reason"] = "NO_REACHABLE_SUCTION_CANDIDATE"
-                        entry["suction_block_reason"] = "无同时满足筛选、接触位 IK 和准备位 IK 的候选"
+                        unavailable = any(row.get("reason") == "SUCTION_CHECK_UNAVAILABLE" for row in discarded)
+                        entry["selection_status"] = "unavailable" if unavailable else "no_candidate"
+                        entry["selection_reason"] = ("SUCTION_CHECK_UNAVAILABLE" if unavailable
+                                                     else "NO_REACHABLE_SUCTION_CANDIDATE")
+                        entry["suction_block_reason"] = ("吸取 IK 检查不可用，未判为姿态不合适" if unavailable
+                                                         else "逐位淘汰明细见 suction_screening_rejections")
                 if entry["screening_status"] != "pass_screening":
                     entry["screening_note"] = "screening 仅供诊断，不阻断持续吸取"
             else:

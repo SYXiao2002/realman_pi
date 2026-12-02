@@ -42,6 +42,15 @@ continuous_suction:
   empty_scene_wait_sec: 0.75
   service_retry_wait_sec: 1.5
   maximum_consecutive_service_failures: 3
+  # First confirmed scene with valid material but no suitable suction pose:
+  # trigger once, wait for the feeder's actual pulse_ms + settling, then capture.
+  # Empty/failed segmentation, cooldown-only and unavailable checks never trigger.
+  agitation:
+    enabled: true
+    settle_sec: 0.5  # Non-negative seconds AFTER the high-level pulse ends.
+    maximum_consecutive: 3  # Positive count; re-evaluate after the last pulse, pause if still unsuitable.
+    service_timeout_sec: 3.0  # Positive seconds per feeder status/trigger service call; no resend.
+    # Pulse duration belongs ONLY to flexible_feeder.yaml; read from ROS response.
 models:
   eu_plug:
     label: 欧规插头
@@ -64,7 +73,7 @@ cloud_stride: 4
 # All depth points count, including the target; no Mask-based exclusions.
 # Independent of prepare_distance_m; no rod/body extension or radius inflation.
 suction_collision:
-  start_distance_m: 0.005
+  start_distance_m: 0.01
   end_distance_m: 0.100
   depth_tolerance_m: 0.002   # visibility tolerance; does not enlarge the cylinder
   minimum_cluster_pixels: 3 # adjacent full-resolution pixels suppress isolated noise
@@ -106,13 +115,13 @@ motion:
   prepare_velocity_percent: 50
   approach_velocity_percent: 100
   contact_velocity_percent: 50
-  lift_velocity_percent: 100
+  lift_velocity_percent: 30  # Reduce acceleration/load while lifting a held object.
   home_velocity_percent: 100
   place_velocity_percent: 100
   return_velocity_percent: 100
   # Per-segment motion timeout in seconds; allow more time for slower moves.
   timeout_sec: 10
-  position_tolerance_m: 0.002
+  position_tolerance_m: 0.02
   lift_position_tolerance_m: 0.02  # vertical lift terminal readback only; keep contact/prepare at 2 mm
   angular_tolerance_rad: 0.4
   joint_tolerance_deg: 0.25

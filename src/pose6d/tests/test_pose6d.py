@@ -922,6 +922,108 @@ def test_motion_lease_renews_without_browser_heartbeat():
     assert port.interrupted == 0
 
 
+def test_watchdog_ignores_reply_for_a_session_closed_and_replaced_while_checking():
+    controller, port, obs, _config = motion_setup()
+    grasps = controller.review[2]
+    command = {"client_id": "client", "observation_id": "obs", "result_id": "result",
+               "grasp_id": "g1", "review_confirmed": True}
+    controller.prepare(command, lambda _: None)
+    entered, finish = threading.Event(), threading.Event()
+    errors = []
+
+    def stale_validation(_token):
+        entered.set()
+        assert finish.wait(2)
+        raise ValueError("task token is absent, expired, or does not own this arm")
+
+    port.validate = stale_validation
+    watchdog = threading.Thread(target=lambda: errors.append(controller.tick()))
+    watchdog.start()
+    try:
+        assert entered.wait(1)
+        controller.session["jog"].state = "completed"
+        controller.close_completed("client", controller.session["id"])
+        port.validate = lambda _: None
+        controller.load("client", obs, grasps, "result")
+        controller.prepare(command, lambda _: None)
+        new_session = controller.session["id"]
+    finally:
+        finish.set()
+        watchdog.join(2)
+    assert errors == [None]
+    assert controller.session["id"] == new_session
+    assert controller.status()["cancel_reason"] == ""
+    assert not controller.cancel.is_set() and port.interrupted == 0
+
+
+def test_watchdog_does_not_inspect_a_pending_acquire():
+    controller, port, _obs, _config = motion_setup()
+    entered, finish = threading.Event(), threading.Event()
+    result = []
+    original_context = port.context
+
+    def acquire(*args):
+        entered.set()
+        assert finish.wait(2)
+        return "token"
+
+    port.acquire = acquire
+    worker = threading.Thread(target=lambda: result.append(controller.prepare({
+        "client_id": "client", "observation_id": "obs", "result_id": "result",
+        "grasp_id": "g1", "review_confirmed": True}, lambda _: None)))
+    worker.start()
+    try:
+        assert entered.wait(1)
+        port.context = lambda: (_ for _ in ()).throw(AssertionError("ACQUIRE is still pending"))
+        assert controller.tick() is None
+        assert not controller.cancel.is_set()
+    finally:
+        port.context = original_context
+        finish.set()
+        worker.join(2)
+    assert result[0]["state"] == "ready"
+
+
+def test_watchdog_skips_validation_while_completed_lease_is_being_released():
+    controller, port, _obs, _config = motion_setup()
+    controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
+                        "grasp_id": "g1", "review_confirmed": True}, lambda _: None)
+    controller.session["jog"].state = "completed"
+    entered, finish = threading.Event(), threading.Event()
+    original_release = port.release
+
+    def release(token):
+        entered.set()
+        assert finish.wait(2)
+        original_release(token)
+
+    port.release = release
+    port.validate = lambda _: (_ for _ in ()).throw(AssertionError("must not validate a closing token"))
+    worker = threading.Thread(target=controller.close_completed, args=("client", controller.session["id"]))
+    worker.start()
+    try:
+        assert entered.wait(1)
+        assert controller.tick() is None
+        assert not controller.cancel.is_set()
+    finally:
+        finish.set()
+        worker.join(2)
+    assert controller.session is None
+
+
+def test_watchdog_renews_before_status_query_can_consume_remaining_ttl():
+    now = [10.]
+    controller, port, _obs, _config = motion_setup(clock=lambda: now[0])
+    controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
+                        "grasp_id": "g1", "review_confirmed": True}, lambda _: None)
+    order = []
+    port.renew = lambda *a: order.append("renew")
+    port.validate = lambda *a: order.append("status")
+    now[0] += 2.1
+    assert controller.tick() is None
+    assert order == ["renew", "status"]
+
+
 def test_disconnect_does_not_interrupt_active_prepare_and_releases_after_completion():
     controller, port, _obs, _config = motion_setup()
     entered, finish = threading.Event(), threading.Event()
