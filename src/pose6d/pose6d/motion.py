@@ -62,6 +62,9 @@ def validate_config(config, suction):
                 "home_velocity_percent", "place_velocity_percent", "return_velocity_percent"):
         if type(config.get(key)) is not int or not 1 <= config[key] <= 100:
             raise ValueError(f"configure {key} in 1..100")
+    approach_blend = config.get("approach_blend_radius_percent", 100)
+    if type(approach_blend) is not int or not 0 <= approach_blend <= 100:
+        raise ValueError("configure approach_blend_radius_percent in 0..100")
     second_prepare = config.get("second_prepare_distance_m")
     if (type(second_prepare) not in (int, float) or not math.isfinite(second_prepare)
             or not 0 <= second_prepare < prepare_distance):
@@ -73,6 +76,9 @@ def validate_config(config, suction):
     blend_radius = config.get("home_place_blend_radius_percent")
     if type(blend_radius) is not int or not 0 <= blend_radius <= 100:
         raise ValueError("configure home_place_blend_radius_percent in 0..100")
+    lift_blend_radius = config.get("lift_home_blend_radius_percent")
+    if type(lift_blend_radius) is not int or not 0 <= lift_blend_radius <= 100:
+        raise ValueError("configure lift_home_blend_radius_percent in 0..100")
     joint_tolerance = config.get("joint_tolerance_deg", .25)
     if (type(joint_tolerance) not in (int, float) or not math.isfinite(joint_tolerance)
             or joint_tolerance <= 0):
@@ -319,53 +325,48 @@ class MotionController:
 
             self._guard()
             actual = self.port.current()
-            target = jog.begin_auto_suction(actual, self.config["second_prepare_distance_m"])
+            approach_target, contact_target = jog.begin_blended_auto_approach(
+                actual, self.config["second_prepare_distance_m"])
             uncertain = True
             self.reason = "正在开启吸盘，确认工具端 24 V"
             feedback(self.status())
             self._auto_tool_power(session_id, True, feedback)
-            self.reason = "MOVEL approaching second preparation position"
+            self.reason = "连接 MOVEL 经过第二准备位，减速到吸取接触位"
             feedback(self.status())
-            actual = self._execute(actual, target, feedback, velocity_percent=self.config["approach_velocity_percent"],
-                                   finish=False)
-            jog.finish_auto_distance(actual)
-
-            target = jog.begin_auto_distance(jog.contact_distance_m)
-            self.reason = "MOVEL approaching suction position slowly"
-            feedback(self.status())
-            actual = self._execute(actual, target, feedback, velocity_percent=self.config["contact_velocity_percent"],
-                                   finish=False)
-            jog.finish_auto_distance(actual)
+            self._guard()
+            session = self.session
+            self.port.check_path(actual, approach_target, session, self._guard)
+            self.port.check_path(approach_target, contact_target, session, self._guard)
+            self._guard()
+            actual = self.port.execute_approach_contact_trajectory(
+                approach_target, contact_target, session["token"], self.cancel, feedback,
+                approach_velocity_percent=self.config["approach_velocity_percent"],
+                approach_blend_radius_percent=self.config.get("approach_blend_radius_percent", 100),
+                contact_velocity_percent=self.config["contact_velocity_percent"],
+            )
+            self._guard()
+            jog.finish_blended_auto_approach(actual)
 
             target = jog.begin_lift(actual, self.config["lift_height_m"])
-            self.reason = "MOVEL lifting vertically in BASE +Z"
+            configured_home = self.config.get("home_joint_degrees")
+            home_joints = (self.port.initial_joints() if configured_home is None else
+                           np.asarray(configured_home, dtype=float).copy())
+            home_pose = self.port.forward_kinematics(home_joints)
+            place_joints = np.asarray(self.config["place_joint_degrees"], dtype=float)
+            place_pose = self.port.forward_kinematics(place_joints)
+            jog.begin_blended_transfer(home_pose, place_pose)
+            self.reason = "提升过程中监测真空；确认后连接 home→place，未吸住则到 home 停稳"
             feedback(self.status())
-            actual = self._execute(actual, target, feedback, velocity_percent=self.config["lift_velocity_percent"],
-                                   finish=False)
-            jog.finish_lift(actual)
-            self.reason = "提升已确认，等待真空开关新采样确认吸附"
-            feedback(self.status())
-            self._guard()
-            holding = self.port.wait_vacuum_holding(self.cancel)
-            self._guard()
-            if holding is None:
-                raise ValueError("提升完成，但真空开关状态不可用或已超时；保持吸盘开启")
-            if holding:
-                configured_home = self.config.get("home_joint_degrees")
-                home_joints = (self.port.initial_joints() if configured_home is None else
-                               np.asarray(configured_home, dtype=float).copy())
-                home_pose = self.port.forward_kinematics(home_joints)
-                place_joints = np.asarray(self.config["place_joint_degrees"], dtype=float)
-                place_pose = self.port.forward_kinematics(place_joints)
-                jog.begin_blended_place(home_pose, place_pose)
-                self.reason = "真空确认已吸附，连接 MOVEJ 经过初始姿态并在放置位停稳"
-                feedback(self.status())
-                actual = self._execute_home_place_trajectory(
-                    home_joints, place_joints, feedback)
+            holding, actual = self._execute_lift_home_place_stream(
+                actual, target, home_joints, place_joints, feedback)
+            if holding is True:
                 jog.finish_place(actual)
                 self.reason = "已到达放置位，正在关闭吸盘，确认工具端 0 V"
             else:
-                self.reason = "真空开关确认未吸附，正在关闭吸盘，确认工具端 0 V"
+                jog.finish_home_without_place(actual)
+                if holding is None:
+                    raise ValueError("提升后真空状态仍未知；已回 home，保持吸盘开启")
+                self.reason = "未吸住，已回 home，正在关闭吸盘，确认工具端 0 V"
             feedback(self.status())
             self._auto_tool_power(session_id, False, feedback)
             if holding:
@@ -378,17 +379,6 @@ class MotionController:
                                        check_path=False, finish=False)
                 jog.finish_return_after_place(actual)
             else:
-                configured_home = self.config.get("home_joint_degrees")
-                home_joints = (self.port.initial_joints() if configured_home is None else
-                               np.asarray(configured_home, dtype=float).copy())
-                home_pose = self.port.forward_kinematics(home_joints)
-                jog.begin_return_home(home_pose)
-                self.reason = "未吸到物体且吸盘已关闭，正在 MOVEJ 回到初始姿态"
-                feedback(self.status())
-                actual = self._execute(actual, home_joints, feedback, command="movej",
-                                       velocity_percent=self.config["return_velocity_percent"],
-                                       check_path=False, finish=False)
-                jog.finish_return_home(actual)
                 jog.finish_missed_pick()
             self.reason = ("自动运动完成；物体已放置、吸盘已关闭（0 V），已回到初始姿态" if holding else
                            "自动运动完成；未吸到物体，吸盘已关闭（0 V），已回到初始姿态")
@@ -480,6 +470,29 @@ class MotionController:
         )
         self._guard()
         return self.port.current()
+
+    def _execute_lift_home_place_stream(self, actual, lift_target, home_joints, place_joints, feedback):
+        self._guard()
+        session = self.session
+        self.reason = "检查竖直提升通道"
+        feedback(self.status())
+        self.port.check_path(actual, lift_target, session, self._guard)
+        self._guard()
+        self.reason = "BASE +Z blending 提升；到达最低高度后按真空状态追加 home/place"
+        feedback(self.status())
+        holding, confirmed = self.port.execute_lift_home_place_stream(
+            lift_target, actual[2, 3], home_joints, place_joints, session["token"],
+            self.cancel, feedback,
+            lift_velocity_percent=self.config["lift_velocity_percent"],
+            lift_blend_radius_percent=self.config["lift_home_blend_radius_percent"],
+            home_velocity_percent=self.config["home_velocity_percent"],
+            place_velocity_percent=self.config["place_velocity_percent"],
+            home_blend_radius_percent=self.config["home_place_blend_radius_percent"],
+            minimum_lift_height_m=self.config["minimum_lift_height_m"],
+            vacuum_confirm_timeout_sec=self.config.get("vacuum_confirm_timeout_sec", 1.5),
+        )
+        self._guard()
+        return holding, confirmed
 
     def _execute(self, actual, target, feedback, command="movel", velocity_percent=None,
                  finish=True, check_path=True):

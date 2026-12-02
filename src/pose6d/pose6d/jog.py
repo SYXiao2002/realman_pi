@@ -85,6 +85,27 @@ class JogSession:
         self.state = "auto_suction"
         return tcp_target(self.contact, self.normal, second_prepare_m, self.tool)
 
+    def begin_blended_auto_approach(self, actual_tcp, second_prepare_m):
+        if self.state != "ready" or not math.isclose(
+                self.confirmed_m, self.prepare_distance_m, rel_tol=0, abs_tol=1e-9):
+            raise ValueError("automatic suction requires the confirmed preparation position")
+        if not 0 <= second_prepare_m < self.prepare_distance_m:
+            raise ValueError("second preparation distance must be between contact and preparation")
+        if second_prepare_m <= self.contact_distance_m:
+            raise ValueError("second preparation distance must remain outside the contact position")
+        self._check_pose(actual_tcp, self.prepare_distance_m)
+        self.pending_m = self.contact_distance_m
+        self.state = "auto_suction"
+        return (tcp_target(self.contact, self.normal, second_prepare_m, self.tool),
+                tcp_target(self.contact, self.normal, self.contact_distance_m, self.tool))
+
+    def finish_blended_auto_approach(self, actual_tcp):
+        if self.state != "auto_suction" or not math.isclose(
+                self.pending_m, self.contact_distance_m, rel_tol=0, abs_tol=1e-9):
+            raise ValueError("blended automatic approach has no pending contact target")
+        self._check_pose(actual_tcp, self.contact_distance_m)
+        self.confirmed_m, self.pending_m = self.contact_distance_m, None
+
     def finish_auto_distance(self, actual_tcp):
         if self.state != "auto_suction" or self.pending_m is None:
             raise ValueError("automatic suction has no pending distance target")
@@ -152,13 +173,20 @@ class JogSession:
         self.state = "placing"
         return self.place_target.copy()
 
-    def begin_blended_place(self, home_pose, target_pose):
-        if self.state != "lifted":
-            raise ValueError("blended placement requires a confirmed vertical lift")
+    def begin_blended_transfer(self, home_pose, target_pose):
+        if self.state != "lifting":
+            raise ValueError("blended transfer requires an active vertical lift")
         self.home_target = rigid(home_pose).copy()
         self.place_target = rigid(target_pose).copy()
+        self.confirmed_m, self.pending_m = None, None
         self.state = "transiting_to_place"
         return self.place_target.copy()
+
+    def finish_home_without_place(self, actual_tcp):
+        if self.state != "transiting_to_place":
+            raise ValueError("home-only transfer is not pending")
+        self._check_target_pose(actual_tcp, self.home_target, "initial posture")
+        self.state = "at_home"
 
     def finish_place(self, actual_tcp):
         if self.state not in ("placing", "transiting_to_place") or not hasattr(self, "place_target"):

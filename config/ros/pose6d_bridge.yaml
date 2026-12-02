@@ -31,9 +31,10 @@ wapr_reliability:
 
 suction_selection:
   maximum_down_angle_deg: 40.0
-  joint_travel_weights: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  joint_travel_weights: [0.001, 0.001, 0.001, 0.001, 0.001, 1.0]
 
-# The continuous runner randomly chooses among safe WAPR batch candidates.
+# The continuous runner prefers the highest BASE-frame suction contact point,
+# then uses weighted joint travel as a deterministic tie-breaker.
 # A confirmed miss cools the same BASE-frame object position for a few fresh
 # observations so another nearby item can be attempted first.
 continuous_suction:
@@ -100,27 +101,28 @@ motion:
   velocity_percent: 10
   prepare_distance_m: 0.04
   second_prepare_distance_m: 0.01
-  lift_height_m: 0.1
-  minimum_lift_height_m: 0.08  # Require at least this much measured BASE +Z travel before vacuum confirmation.
-  # Wait for post-lift IO updates; require two samples and allow vacuum to build.
+  lift_height_m: 0.08
+  minimum_lift_height_m: 0.04  # Require this much measured BASE +Z travel before choosing the route.
+  # Accumulate two fresh vacuum samples during the lift; unresolved state keeps suction powered.
   vacuum_confirm_timeout_sec: 1.5
   # Initial posture for both the transfer before placing and the final return.
   # null reads the posture saved by the controller web pendant. To override it:
   home_joint_degrees: [9.760, 11.964, 106.229, -1.437, 54.787, 10.141]
   # home_joint_degrees: null
-  # After lifting and confirming suction: connected MOVEJ through home (blended),
-  # stop and verify at place, switch suction off (0 V), then MOVEJ home.
+  # Lift, detect suction while moving, and append home/place or home-only branch.
+  lift_home_blend_radius_percent: 100
   # Transit/placement bypass grasp workspace bounds.
   place_joint_degrees: [95.045, 11.965, 106.228, -1.437, 54.787, 10.14]
   # Each segment has its own SDK speed percentage (integer 1..100).
-  prepare_velocity_percent: 90
-  approach_velocity_percent: 90
+  prepare_velocity_percent: 100
+  approach_velocity_percent: 100
+  approach_blend_radius_percent: 100  # Pass through +10 mm while decelerating toward contact.
   contact_velocity_percent: 20
-  lift_velocity_percent: 90  # Reduce acceleration/load while lifting a held object.
-  home_velocity_percent: 90
+  lift_velocity_percent: 100  # Reduce acceleration/load while lifting a held object.
+  home_velocity_percent: 100
   home_place_blend_radius_percent: 100
-  place_velocity_percent: 90
-  return_velocity_percent: 90
+  place_velocity_percent: 100
+  return_velocity_percent: 100
   # Per-segment motion timeout in seconds; allow more time for slower moves.
   timeout_sec: 10
   position_tolerance_m: 0.02

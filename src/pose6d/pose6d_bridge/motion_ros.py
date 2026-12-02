@@ -6,11 +6,13 @@ import time
 
 import numpy as np
 from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
 from realman_msgs.action import ExecuteMotion, ExecuteTrajectory
 from realman_msgs.msg import MotionWaypoint
 from realman_msgs.srv import (
+    AppendTrajectoryWaypoints,
     ForwardKinematics,
     GetCurrentPose,
     GetJointLimits,
@@ -62,6 +64,8 @@ class MotionRosPort:
         self.init_pose = node.create_client(Trigger, f"/{arm}/get_init_pose", callback_group=self.group)
         self.fk = node.create_client(ForwardKinematics, f"/{arm}/forward_kinematics", callback_group=self.group)
         self.task = node.create_client(TaskControl, f"/{arm}/task_control", callback_group=self.group)
+        self.append_trajectory = node.create_client(
+            AppendTrajectoryWaypoints, f"/{arm}/append_trajectory_waypoints", callback_group=self.group)
         self.tool_power = node.create_client(SetToolPower, f"/{arm}/tool_power_control", callback_group=self.group)
         self.tool_power_status = node.create_client(Trigger, f"/{arm}/tool_power_status", callback_group=self.group)
         self.select_tool_client = node.create_client(SelectFrame, f"/{arm}/coordinates/select_tool", callback_group=self.group)
@@ -77,6 +81,9 @@ class MotionRosPort:
         self.vacuum_lock = threading.Lock()
         self.joint_samples = []
         self.joint_lock = threading.Lock()
+        self.pose_state = None
+        self.pose_state_at = 0.0
+        self.pose_lock = threading.Lock()
         self.active_goal = None
         self.goal_lock = threading.Lock()
         self.unknown_lease = False
@@ -90,6 +97,8 @@ class MotionRosPort:
                            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL),
                 callback_group=self.group),
             node.create_subscription(JointState, f"/{arm}/joint_states", self._joints, 10,
+                                     callback_group=self.group),
+            node.create_subscription(PoseStamped, f"/{arm}/current_pose", self._current_pose_state, 10,
                                      callback_group=self.group),
             node.create_subscription(
                 String, f"/{arm}/vacuum/state", self._vacuum_state_event,
@@ -118,6 +127,17 @@ class MotionRosPort:
                 self.vacuum_state, self.vacuum_state_at = value, time.monotonic()
         except (TypeError, ValueError):
             return
+
+    def _current_pose_state(self, message):
+        pose = message.pose.position
+        stamp_ns = int(message.header.stamp.sec) * 1_000_000_000 + int(message.header.stamp.nanosec)
+        z = float(pose.z)
+        if (message.header.frame_id != f"{self.arm}/base_link" or stamp_ns <= 0
+                or not np.isfinite(z)):
+            return
+        with self.pose_lock:
+            self.pose_state = (stamp_ns, z)
+            self.pose_state_at = time.monotonic()
 
     def vacuum_holding(self):
         with self.vacuum_lock:
@@ -236,14 +256,15 @@ class MotionRosPort:
                   if read_only else "outcome is unknown")
         raise TimeoutError(f"{operation} timed out after {timeout:g}s (elapsed {elapsed:.3f}s); {detail}")
 
-    def _service(self, client, request, *, on_late=None, read_only=False):
+    def _service(self, client, request, *, on_late=None, read_only=False, timeout_sec=None):
         control_timeout = float(self.config["service_timeout_sec"])
         name = getattr(client, "srv_name", None)
         if not name:
             name = next((f"/{self.arm}/{suffix}" for attr, suffix in (
                 ("pose", "get_current_pose"), ("fk", "forward_kinematics"), ("init_pose", "get_init_pose"),
                 ("joint_limits", "get_joint_limits"),
-                ("task", "task_control"), ("tool_power", "tool_power_control"),
+                ("task", "task_control"), ("append_trajectory", "append_trajectory_waypoints"),
+                ("tool_power", "tool_power_control"),
                 ("tool_power_status", "tool_power_status"),
                 ("select_tool_client", "coordinates/select_tool"), ("stop_client", "stop"))
                 if client is getattr(self, attr, None)), "ROS service")
@@ -255,7 +276,9 @@ class MotionRosPort:
             operation += f" ({task_operation})"
             status_query = request.operation == TaskControl.Request.STATUS
         timeout = control_timeout
-        if read_only or status_query:
+        if timeout_sec is not None:
+            timeout = float(timeout_sec)
+        elif read_only or status_query:
             timeout = float(
                 self.config.get("read_service_timeout_sec", control_timeout)
             )
@@ -316,6 +339,22 @@ class MotionRosPort:
                 future.add_done_callback(completed)
                 raise
         return wait()
+
+    def _poll_motion_pose(self):
+        request = GetCurrentPose.Request()
+        request.reference_type, request.reference_name = GetCurrentPose.Request.BASE, "base"
+        response = self._service(
+            self.pose, request, read_only=True,
+            timeout_sec=min(.5, self.state_timeout_sec),
+        )
+        position = np.asarray(response.pose_position_m, dtype=float)
+        if (not response.success or response.api2_status != 0 or position.shape != (3,)
+                or not np.isfinite(position).all()):
+            raise ValueError("live BASE TCP pose query returned invalid feedback")
+        stamp_ns = self.node.get_clock().now().nanoseconds
+        with self.pose_lock:
+            self.pose_state = (stamp_ns, float(position[2]))
+            self.pose_state_at = time.monotonic()
 
     def context(self):
         with self.lease_lock:
@@ -775,6 +814,336 @@ class MotionRosPort:
                 f"ROS action /{self.arm}/execute_trajectory result timed out after "
                 f"{trajectory_timeout + self.config['service_timeout_sec']:g}s "
                 f"(elapsed {elapsed:.3f}s); terminal outcome is unknown; retaining task lease")
+        finally:
+            with self.goal_lock:
+                self.active_goal = None
+
+    def execute_approach_contact_trajectory(
+            self, approach_target, contact_target, token, cancel, feedback, *,
+            approach_velocity_percent, approach_blend_radius_percent, contact_velocity_percent):
+        """Blend through the second preparation pose and stop at suction contact."""
+        approach = rigid(approach_target)
+        contact = rigid(contact_target)
+        if not 0 <= approach_blend_radius_percent <= 100:
+            raise ValueError("approach blend radius must be in 0..100 percent")
+        if not self.trajectory_action.wait_for_server(timeout_sec=self.config["service_timeout_sec"]):
+            raise TimeoutError(f"ROS action /{self.arm}/execute_trajectory unavailable")
+
+        trajectory_timeout = 2.0 * float(self.config["timeout_sec"])
+        goal = ExecuteTrajectory.Goal()
+        goal.reference_type, goal.reference_name = ExecuteTrajectory.Goal.BASE, "base"
+        goal.timeout_sec, goal.task_token = trajectory_timeout, token
+        for target, velocity, blend in (
+                (approach, approach_velocity_percent, approach_blend_radius_percent),
+                (contact, contact_velocity_percent, 0)):
+            waypoint = MotionWaypoint()
+            waypoint.command = ExecuteTrajectory.Goal.MOVEL
+            waypoint.pose_position_m, waypoint.pose_quaternion_wxyz = to_pose(target)
+            waypoint.velocity_percent = velocity
+            waypoint.blend_radius_percent = blend
+            goal.waypoints.append(waypoint)
+
+        with self.goal_lock:
+            self.unknown_action = True
+        future = self.trajectory_action.send_goal_async(goal)
+        try:
+            handle = self._wait_future(
+                future, self.config["service_timeout_sec"],
+                operation=f"ROS action /{self.arm}/execute_trajectory approach/contact goal acceptance")
+        except Exception:
+            if not future.done():
+                future.add_done_callback(self._cancel_late_goal)
+            try:
+                self.interrupt()
+            except Exception:
+                pass
+            raise
+        if not handle.accepted:
+            with self.goal_lock:
+                self.unknown_action = False
+            raise ValueError("driver rejected the approach-to-contact trajectory")
+        with self.goal_lock:
+            self.active_goal = handle
+        try:
+            result_future = handle.get_result_async()
+        except Exception:
+            self.interrupt()
+            raise
+
+        started = time.monotonic()
+        deadline = started + trajectory_timeout + self.config["service_timeout_sec"]
+        cancel_sent = False
+        try:
+            while time.monotonic() < deadline:
+                if cancel.is_set() and not cancel_sent:
+                    cancel_sent = True
+                    handle.cancel_goal_async()
+                if result_future.done():
+                    wrapped = result_future.result()
+                    result = wrapped.result
+                    if (wrapped.status != GoalStatus.STATUS_SUCCEEDED or not result.success
+                            or result.terminal_state != ExecuteTrajectory.Result.SUCCEEDED
+                            or result.api2_status != 0 or result.completed_waypoints != 2):
+                        with self.goal_lock:
+                            self.unknown_action = False
+                        api2_detail = (f" (API2 status {result.api2_status})"
+                                       if result.api2_status != 0 else "")
+                        raise MotionExecutionError(
+                            "approach-to-contact trajectory did not complete both waypoints"
+                            f"{api2_detail}: {result.message}",
+                            api2_status=result.api2_status, command="EXECUTE_TRAJECTORY")
+                    with self.goal_lock:
+                        self.unknown_action = False
+                    return self.current()
+                time.sleep(.01)
+
+            elapsed = time.monotonic() - started
+            raise TimeoutError(
+                f"ROS action /{self.arm}/execute_trajectory approach/contact result timed out after "
+                f"{trajectory_timeout + self.config['service_timeout_sec']:g}s "
+                f"(elapsed {elapsed:.3f}s); terminal outcome is unknown; retaining task lease")
+        except Exception:
+            if not result_future.done():
+                cancel.set()
+                try:
+                    self.interrupt()
+                except Exception:
+                    pass
+                result_future.add_done_callback(self._observe_late_result)
+            raise
+        finally:
+            with self.goal_lock:
+                self.active_goal = None
+
+    def execute_lift_home_place_stream(
+            self, lift_target, lift_start_z, home_joints, place_joints, token, cancel, feedback, *,
+            lift_velocity_percent, lift_blend_radius_percent, home_velocity_percent,
+            place_velocity_percent, home_blend_radius_percent, minimum_lift_height_m,
+            vacuum_confirm_timeout_sec):
+        """Lift while sensing, then append either home or home-to-place to the live queue."""
+        home = self._joint_vector(home_joints)
+        place = self._joint_vector(place_joints)
+        if not 0 <= lift_blend_radius_percent <= 100 or not 0 <= home_blend_radius_percent <= 100:
+            raise ValueError("lift/home blend radii must be in 0..100 percent")
+        if not self.action.wait_for_server(timeout_sec=self.config["service_timeout_sec"]):
+            raise TimeoutError(f"ROS action /{self.arm}/execute_trajectory unavailable")
+        if not self.append_trajectory.wait_for_service(timeout_sec=self.config["service_timeout_sec"]):
+            raise TimeoutError(f"ROS service /{self.arm}/append_trajectory_waypoints unavailable")
+
+        trajectory_timeout = 3.0 * float(self.config["timeout_sec"])
+        target_lift_m = float(lift_target[2, 3]) - float(lift_start_z)
+        if not np.isfinite(target_lift_m) or target_lift_m <= 0:
+            raise ValueError("BASE +Z lift target must be above the measured starting pose")
+        launch_segment_m = min(.02, minimum_lift_height_m / 2, target_lift_m / 4)
+        launch_target = rigid(lift_target).copy()
+        launch_target[2, 3] = lift_start_z + launch_segment_m
+        goal = ExecuteTrajectory.Goal()
+        goal.reference_type, goal.reference_name = ExecuteTrajectory.Goal.BASE, "base"
+        goal.timeout_sec, goal.task_token, goal.allow_append = trajectory_timeout, token, True
+        for target in (launch_target, lift_target):
+            waypoint = MotionWaypoint()
+            waypoint.command = ExecuteTrajectory.Goal.MOVEL
+            waypoint.pose_position_m, waypoint.pose_quaternion_wxyz = to_pose(target)
+            waypoint.velocity_percent = lift_velocity_percent
+            waypoint.blend_radius_percent = lift_blend_radius_percent
+            goal.waypoints.append(waypoint)
+
+        with self.goal_lock:
+            self.unknown_action = True
+        future = self.trajectory_action.send_goal_async(goal)
+        try:
+            handle = self._wait_future(
+                future, self.config["service_timeout_sec"],
+                operation=f"ROS action /{self.arm}/execute_trajectory goal acceptance")
+        except Exception:
+            if not future.done():
+                future.add_done_callback(self._cancel_late_goal)
+            try:
+                self.interrupt()
+            except Exception:
+                pass
+            raise
+        if not handle.accepted:
+            with self.goal_lock:
+                self.unknown_action = False
+            raise ValueError("driver rejected the streaming lift trajectory")
+        with self.goal_lock:
+            self.active_goal = handle
+        try:
+            result_future = handle.get_result_async()
+        except Exception:
+            self.interrupt()
+            raise
+
+        started = time.monotonic()
+        started_ns = self.node.get_clock().now().nanoseconds
+        last_pose_poll = started
+        clearance_started = None
+        lift_started_stamp_ns = None
+        last_vacuum_stamp = started_ns
+        previous_holding = None
+        consecutive_holding = 0
+        consecutive_empty = 0
+        latest_holding = None
+        fresh_vacuum_samples = 0
+        measured_lift_m = None
+        branch = None
+        appended = False
+        cancel_sent = False
+        deadline = started + trajectory_timeout + self.config["service_timeout_sec"]
+        clearance_deadline = started + float(self.config["timeout_sec"])
+
+        def append_branch(holding):
+            home_waypoint = MotionWaypoint()
+            home_waypoint.command = ExecuteTrajectory.Goal.MOVEJ
+            home_waypoint.joint_degrees = home.tolist()
+            home_waypoint.velocity_percent = home_velocity_percent
+            home_waypoint.blend_radius_percent = home_blend_radius_percent if holding is True else 0
+            waypoints = [home_waypoint]
+            if holding is True:
+                place_waypoint = MotionWaypoint()
+                place_waypoint.command = ExecuteTrajectory.Goal.MOVEJ
+                place_waypoint.joint_degrees = place.tolist()
+                place_waypoint.velocity_percent = place_velocity_percent
+                place_waypoint.blend_radius_percent = 0
+                waypoints.append(place_waypoint)
+            request = AppendTrajectoryWaypoints.Request()
+            request.task_token, request.waypoints, request.final = token, waypoints, True
+            response = self._service(self.append_trajectory, request)
+            if not response.success or response.submitted_waypoints != len(waypoints):
+                raise ValueError(response.message or "driver rejected the conditional home/place branch")
+
+        try:
+            while time.monotonic() < deadline:
+                if cancel.is_set() and not cancel_sent:
+                    cancel_sent = True
+                    handle.cancel_goal_async()
+                if result_future.done():
+                    wrapped = result_future.result()
+                    result = wrapped.result
+                    if not appended:
+                        with self.goal_lock:
+                            self.unknown_action = False
+                        raise ValueError("streaming lift ended before the measured lift gate was reached")
+                    expected_count = 4 if branch is True else 3
+                    expected_final = place if branch is True else home
+                    if (wrapped.status != GoalStatus.STATUS_SUCCEEDED or not result.success
+                            or result.terminal_state != ExecuteTrajectory.Result.SUCCEEDED
+                            or result.api2_status != 0 or result.completed_waypoints != expected_count):
+                        with self.goal_lock:
+                            self.unknown_action = False
+                        api2_detail = (f" (API2 status {result.api2_status})"
+                                       if result.api2_status != 0 else "")
+                        raise MotionExecutionError(
+                            "conditional lift/home/place trajectory did not complete its selected branch"
+                            f"{api2_detail}: {result.message}",
+                            api2_status=result.api2_status, command="EXECUTE_TRAJECTORY")
+                    with self.goal_lock:
+                        self.unknown_action = False
+                    actual_joints = np.rad2deg(self._settled_joints())
+                    if np.max(np.abs(actual_joints - expected_final)) > self.config.get(
+                            "joint_tolerance_deg", .25):
+                        label = "place" if branch is True else "home"
+                        raise ValueError(f"conditional trajectory final joint readback does not match {label}")
+                    return branch, self.current()
+
+                if cancel.is_set():
+                    continue
+                with self.pose_lock:
+                    pose_sample = self.pose_state
+                    pose_received_at = self.pose_state_at
+                now = time.monotonic()
+                pose_freshness = min(.25, self.state_timeout_sec / 2)
+                if ((pose_sample is None or now - pose_received_at >= pose_freshness)
+                        and now - last_pose_poll >= .1):
+                    last_pose_poll = now
+                    try:
+                        self._poll_motion_pose()
+                    except Exception as error:
+                        self.node.get_logger().debug(f"live BASE TCP feedback query failed: {error}")
+                    with self.pose_lock:
+                        pose_sample = self.pose_state
+                        pose_received_at = self.pose_state_at
+                if (pose_sample is not None and pose_received_at >= started
+                        and now - pose_received_at < self.state_timeout_sec
+                        and pose_sample[0] > started_ns):
+                    achieved_height = pose_sample[1] - lift_start_z
+                    measured_lift_m = achieved_height
+                    movement_threshold = min(.005, minimum_lift_height_m / 4)
+                    if achieved_height >= movement_threshold and lift_started_stamp_ns is None:
+                        lift_started_stamp_ns = pose_sample[0]
+                    if achieved_height >= minimum_lift_height_m and clearance_started is None:
+                        clearance_started = now
+
+                if clearance_started is None and now >= clearance_deadline:
+                    if pose_sample is None:
+                        detail = "no BASE TCP feedback was received"
+                    else:
+                        detail = (f"last measured Z delta={pose_sample[1] - lift_start_z:.3f} m, "
+                                  f"sample age={max(0.0, now - pose_received_at):.3f} s")
+                    raise TimeoutError(
+                        "fresh BASE TCP feedback did not confirm the minimum lift height "
+                        f"({detail}; required={minimum_lift_height_m:.3f} m)")
+
+                if lift_started_stamp_ns is not None and branch is None:
+                    with self.vacuum_lock:
+                        state, received_at = self.vacuum_state, self.vacuum_state_at
+                    stamp = state.get("stamp_ns") if state else None
+                    holding = self._vacuum_holding(state, received_at)
+                    new_sample = (type(stamp) is int and stamp > max(last_vacuum_stamp, lift_started_stamp_ns)
+                                  and received_at >= started)
+                    if new_sample:
+                        fresh_vacuum_samples += 1
+                        last_vacuum_stamp = stamp
+                        if holding is None:
+                            previous_holding, consecutive_holding, consecutive_empty = None, 0, 0
+                            latest_holding = None
+                        else:
+                            consecutive_holding = (consecutive_holding + 1
+                                                   if holding is previous_holding else 1)
+                            consecutive_empty = consecutive_empty + 1 if holding is False else 0
+                            previous_holding, latest_holding = holding, holding
+                    elif holding is None:
+                        previous_holding, consecutive_holding = None, 0
+                        consecutive_empty = 0
+                        latest_holding = None
+
+                    confirmed_holding = latest_holding is True and consecutive_holding >= 2
+                    confirmed_empty = latest_holding is False and consecutive_empty >= 2
+                    if clearance_started is not None:
+                        timed_out = now - clearance_started >= vacuum_confirm_timeout_sec
+                        if confirmed_holding:
+                            branch = True
+                        elif confirmed_empty:
+                            branch = False
+                        elif timed_out:
+                            branch = None
+                        if confirmed_holding or confirmed_empty or timed_out:
+                            route = "place" if branch is True else "home" if branch is False else "home_unknown"
+                            self.node.get_logger().info(
+                                f"lift transfer branch={route} measured_lift_m={measured_lift_m:.3f} "
+                                f"minimum_lift_m={minimum_lift_height_m:.3f} "
+                                f"vacuum_samples={fresh_vacuum_samples} "
+                                f"wait_after_gate_sec={now - clearance_started:.3f}")
+                            append_branch(branch)
+                            appended = True
+
+                time.sleep(.01)
+
+            elapsed = time.monotonic() - started
+            raise TimeoutError(
+                f"ROS action /{self.arm}/execute_trajectory streaming result timed out after "
+                f"{trajectory_timeout + self.config['service_timeout_sec']:g}s "
+                f"(elapsed {elapsed:.3f}s); terminal outcome is unknown; retaining task lease")
+        except Exception:
+            if not result_future.done():
+                cancel.set()
+                try:
+                    self.interrupt()
+                except Exception:
+                    pass
+                result_future.add_done_callback(self._observe_late_result)
+            raise
         finally:
             with self.goal_lock:
                 self.active_goal = None

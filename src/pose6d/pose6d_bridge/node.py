@@ -1394,6 +1394,10 @@ class PoseBridge(Node):
                                      "lift_height_mm": lift_height * 1000,
                                      "minimum_lift_height_mm": self.motion_config.get(
                                          "minimum_lift_height_m", lift_height) * 1000,
+                                     "lift_home_blend_radius_percent": self.motion_config.get(
+                                         "lift_home_blend_radius_percent", 0),
+                                     "approach_blend_radius_percent": self.motion_config.get(
+                                         "approach_blend_radius_percent", 100),
                                      "home_place_blend_radius_percent": self.motion_config.get(
                                          "home_place_blend_radius_percent", 0),
                                      "home_joint_degrees": self.motion_config.get("home_joint_degrees"),

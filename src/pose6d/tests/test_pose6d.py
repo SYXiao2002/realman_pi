@@ -100,6 +100,10 @@ def test_transit_blend_configuration_requires_valid_percent_and_minimum_lift():
     with pytest.raises(ValueError, match="home_place_blend_radius_percent"):
         validate_config(config, controller.suction)
     config["home_place_blend_radius_percent"] = 5
+    config["lift_home_blend_radius_percent"] = 101
+    with pytest.raises(ValueError, match="lift_home_blend_radius_percent"):
+        validate_config(config, controller.suction)
+    config["lift_home_blend_radius_percent"] = 100
     config["minimum_lift_height_m"] = config["lift_height_m"] + .001
     with pytest.raises(ValueError, match="minimum_lift_height_m"):
         validate_config(config, controller.suction)
@@ -187,6 +191,25 @@ def _jog_session_at_suction_position():
     session.finish_auto_distance(contact)
     lift_target = session.begin_lift(contact, .1)
     return session, lift_target
+
+
+def test_blended_auto_approach_passes_second_prepare_and_stops_at_contact():
+    contact_frame = np.diag([1., -1., -1., 1.])
+    session = JogSession(contact_frame, [0, 0, 1], np.eye(4), min_m=-.01, max_m=.05,
+                         max_step_m=.01, position_tolerance_m=.002,
+                         angular_tolerance_rad=.035, contact_offset_m=.005,
+                         minimum_lift_height_m=.04)
+    prepare = session.prepare()
+    session.finish(True, prepare)
+
+    approach, contact = session.begin_blended_auto_approach(prepare, .01)
+    assert session.state == "auto_suction" and session.pending_m == pytest.approx(-.005)
+    assert approach[2, 3] == pytest.approx(prepare[2, 3] - .03)
+    assert contact[2, 3] == pytest.approx(prepare[2, 3] - .045)
+
+    session.finish_blended_auto_approach(contact)
+    assert session.confirmed_m == pytest.approx(-.005) and session.pending_m is None
+    assert session.begin_lift(contact, .1)[2, 3] == pytest.approx(contact[2, 3] + .1)
 
 
 def test_vertical_lift_has_a_separate_bounded_position_tolerance():
@@ -411,6 +434,8 @@ def motion_setup(*, execute_error=None, unknown=False, holding=True, clock=time.
         "min_distance_m": -.02, "max_distance_m": .08, "contact_offset_m": .005, "max_step_m": .1,
         "velocity_percent": 10, "prepare_distance_m": .04, "second_prepare_distance_m": .005,
         "lift_height_m": .05, "minimum_lift_height_m": .04,
+        "approach_blend_radius_percent": 100,
+        "lift_home_blend_radius_percent": 100,
         "home_place_blend_radius_percent": 5,
         "prepare_velocity_percent": 10, "approach_velocity_percent": 20,
         "contact_velocity_percent": 5, "lift_velocity_percent": 10,
@@ -437,7 +462,9 @@ def motion_setup(*, execute_error=None, unknown=False, holding=True, clock=time.
             self.commands = []
             self.velocities = []
             self.operations = []
+            self.approach_trajectories = []
             self.trajectories = []
+            self.streams = []
             self.unknown = unknown
             self.holding = holding
             self.home_joints = np.array([10., 12., 106., -1., 55., 10.])
@@ -461,7 +488,7 @@ def motion_setup(*, execute_error=None, unknown=False, holding=True, clock=time.
             return self.home_joints.copy()
         def forward_kinematics(self, joints):
             if np.array_equal(joints, self.place_joints):
-                assert controller.status()["state"] == "lifted"
+                assert controller.status()["state"] == "lifting"
                 self.operations.append(("place_fk", None))
             return self.joint_poses[tuple(joints)].copy()
         def wait_vacuum_holding(self, cancel):
@@ -479,6 +506,22 @@ def motion_setup(*, execute_error=None, unknown=False, holding=True, clock=time.
             self.velocities.append(velocity_percent)
             self.operations.append((command, velocity_percent))
             self.pose = self.joint_poses[tuple(target)].copy() if command == "movej" else target.copy()
+        def execute_approach_contact_trajectory(self, approach, contact, token, cancel, feedback, *,
+                                                approach_velocity_percent,
+                                                approach_blend_radius_percent,
+                                                contact_velocity_percent):
+            if execute_error: raise RuntimeError(execute_error)
+            if cancel.is_set(): raise RuntimeError("canceled")
+            approach, contact = np.asarray(approach), np.asarray(contact)
+            self.approach_trajectories.append(
+                (approach.copy(), contact.copy(), approach_blend_radius_percent))
+            self.commands.extend(["movel", "movel"])
+            self.executed_targets.extend([approach.copy(), contact.copy()])
+            self.velocities.extend([approach_velocity_percent, contact_velocity_percent])
+            self.operations.extend([("movel", approach_velocity_percent),
+                                    ("movel", contact_velocity_percent)])
+            self.pose = contact.copy()
+            return self.pose.copy()
         def execute_home_place_trajectory(self, home, place, token, cancel, feedback, *,
                                           home_velocity_percent, place_velocity_percent,
                                           home_blend_radius_percent):
@@ -492,6 +535,29 @@ def motion_setup(*, execute_error=None, unknown=False, holding=True, clock=time.
             self.operations.append(("trajectory", home_velocity_percent, place_velocity_percent,
                                     home_blend_radius_percent))
             self.pose = self.place_pose.copy()
+        def execute_lift_home_place_stream(self, lift_target, lift_start_z, home, place, token,
+                                           cancel, feedback, **kwargs):
+            assert controller.status()["confirmed_mm"] is None
+            if execute_error: raise RuntimeError(execute_error)
+            if cancel.is_set(): raise RuntimeError("canceled")
+            home, place = np.asarray(home), np.asarray(place)
+            self.streams.append((self.holding, kwargs["lift_blend_radius_percent"],
+                                 kwargs["home_blend_radius_percent"]))
+            self.commands.append("movel")
+            self.executed_targets.append(lift_target.copy())
+            self.velocities.append(kwargs["lift_velocity_percent"])
+            if self.holding is True:
+                self.commands.extend(["movej", "movej"])
+                self.executed_targets.extend([home.copy(), place.copy()])
+                self.velocities.extend([kwargs["home_velocity_percent"], kwargs["place_velocity_percent"]])
+                self.pose = self.place_pose.copy()
+            else:
+                self.commands.append("movej")
+                self.executed_targets.append(home.copy())
+                self.velocities.append(kwargs["home_velocity_percent"])
+                self.pose = self.home_pose.copy()
+            self.operations.append(("stream", self.holding))
+            return self.holding, self.pose.copy()
         def set_tool_power(self, enabled, token):
             assert token == "token" and self.busy
             self.operations.append(("power", enabled))
@@ -607,9 +673,9 @@ def test_automatic_suction_uses_configured_points_speeds_and_returns_after_relea
     assert port.commands == ["movej_p", "movel", "movel", "movel", "movej", "movej", "movej"]
     assert port.velocities == [10, 20, 5, 10, 11, 12, 13]
     assert port.operations == ([("movej_p", 10), ("power", True), ("movel", 20),
-                               ("movel", 5), ("movel", 10), ("vacuum", True)]
+                               ("movel", 5)]
                               + ([("initial_joints", None)] if home_source == "controller" else [])
-                              + [("place_fk", None), ("trajectory", 11, 12, 5),
+                              + [("place_fk", None), ("stream", True),
                                  ("power", False), ("movej", 13)])
     assert complete["tool_power"]["voltage_v"] == 0
     first, contact, lift = [target for _actual, target in port.targets[1:]]
@@ -617,7 +683,8 @@ def test_automatic_suction_uses_configured_points_speeds_and_returns_after_relea
     np.testing.assert_array_equal(port.executed_targets[-3], home_joints)
     np.testing.assert_array_equal(port.executed_targets[-2], config["place_joint_degrees"])
     np.testing.assert_array_equal(port.executed_targets[-1], home_joints)
-    assert len(port.trajectories) == 1 and port.trajectories[0][2] == 5
+    assert port.streams == [(True, 100, 5)]
+    assert port.approach_trajectories[0][2] == 100
     assert np.linalg.norm(first[:3, 3] - port.targets[0][1][:3, 3]) == pytest.approx(.035)
     assert np.linalg.norm(contact[:3, 3] - first[:3, 3]) == pytest.approx(.01)
     assert contact[2, 3] == pytest.approx(first[2, 3] - .01)
@@ -642,7 +709,7 @@ def test_automatic_suction_without_object_turns_off_and_returns_to_initial_postu
 
     assert complete["state"] == "missed" and complete["tool_power"]["voltage_v"] == 0
     assert port.commands == ["movej_p", "movel", "movel", "movel", "movej"]
-    assert port.operations[-3:] == [("power", False), ("initial_joints", None), ("movej", 13)]
+    assert port.operations[-2:] == [("stream", False), ("power", False)]
     assert ("power", False) in port.operations
     assert len(port.targets) == 4
     np.testing.assert_allclose(port.pose, port.home_pose, atol=1e-9)
@@ -652,21 +719,18 @@ def test_automatic_suction_does_not_check_vacuum_or_transit_after_short_lift():
     controller, port, _obs, _config = motion_setup()
     prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
                                    "grasp_id": "g1", "review_confirmed": True}, lambda _event: None)
-    execute = port.execute
+    def short_lift(target, lift_start_z, *_args, **_kwargs):
+        port.pose = target.copy()
+        port.pose[2, 3] -= .02
+        raise ValueError("vertical lift height 0.030000 m is below the configured minimum 0.040000 m")
 
-    def short_lift(target, token, cancel, feedback, **kwargs):
-        execute(target, token, cancel, feedback, **kwargs)
-        if controller.status()["state"] == "lifting":
-            port.pose[2, 3] -= .02
-
-    port.execute = short_lift
+    port.execute_lift_home_place_stream = short_lift
     with pytest.raises(ValueError, match="below the configured minimum 0.040000 m"):
         controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]}, lambda _: None)
 
     assert controller.status()["state"] == "blocked"
-    assert port.operations[-1][0] == "movel"
-    assert not any(operation[0] == "vacuum" for operation in port.operations)
-    assert port.trajectories == []
+    assert port.streams == []
+    assert not any(operation[0] == "stream" for operation in port.operations)
     assert controller.status()["tool_power"]["voltage_v"] == 24
 
 
@@ -732,13 +796,13 @@ def test_automatic_suction_with_unknown_vacuum_state_keeps_power_on_and_blocks()
     prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
                                    "grasp_id": "g1", "review_confirmed": True}, feedback)
 
-    with pytest.raises(ValueError, match="真空开关状态不可用或已超时"):
+    with pytest.raises(ValueError, match="真空状态仍未知"):
         controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]}, feedback)
 
     assert controller.status()["state"] == "blocked"
     assert controller.status()["tool_power"]["voltage_v"] == 24
-    assert port.commands == ["movej_p", "movel", "movel", "movel"]
-    assert port.operations[-1] == ("vacuum", None)
+    assert port.commands == ["movej_p", "movel", "movel", "movel", "movej"]
+    assert port.operations[-1] == ("stream", None)
 
 
 @pytest.mark.parametrize("failure", ["action", "position", "orientation", "stop"])
@@ -747,21 +811,22 @@ def test_automatic_suction_place_requires_confirmed_arrival_before_power_off(fai
     feedback = lambda _event: None
     prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
                                    "grasp_id": "g1", "review_confirmed": True}, feedback)
-    execute = port.execute_home_place_trajectory
+    execute = port.execute_lift_home_place_stream
 
-    def fail_place(home, place, token, cancel, callback, **kwargs):
+    def fail_place(lift, start_z, home, place, token, cancel, callback, **kwargs):
         placing = controller.status()["state"] == "transiting_to_place"
         if placing and failure == "action":
-            raise RuntimeError("place trajectory failed")
+            raise RuntimeError("conditional place trajectory failed")
         if placing and failure == "stop":
             controller.stop("client", prepared["session_id"])
-        execute(home, place, token, cancel, callback, **kwargs)
+        holding, actual = execute(lift, start_z, home, place, token, cancel, callback, **kwargs)
         if placing and failure == "position":
-            port.pose[0, 3] += .01
+            actual[0, 3] += .01
         if placing and failure == "orientation":
-            port.pose[:3, :3] = port.pose[:3, :3] @ np.diag([-1, -1, 1])
+            actual[:3, :3] = actual[:3, :3] @ np.diag([-1, -1, 1])
+        return holding, actual
 
-    port.execute_home_place_trajectory = fail_place
+    port.execute_lift_home_place_stream = fail_place
     with pytest.raises((RuntimeError, ValueError), match="place|trajectory|canceled"):
         controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]}, feedback)
 
@@ -776,24 +841,25 @@ def test_automatic_suction_requires_valid_transit_targets_before_power_off(failu
     feedback = lambda _event: None
     prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
                                    "grasp_id": "g1", "review_confirmed": True}, feedback)
-    execute_trajectory = port.execute_home_place_trajectory
+    execute_trajectory = port.execute_lift_home_place_stream
 
-    def fail_trajectory(home, place, token, cancel, callback, **kwargs):
+    def fail_trajectory(lift, start_z, home, place, token, cancel, callback, **kwargs):
         transiting = controller.status()["state"] == "transiting_to_place"
         if transiting and failure == "action":
-            raise RuntimeError("home-to-place trajectory failed")
+            raise RuntimeError("conditional lift-home-place trajectory failed")
         if transiting and failure == "stop":
             controller.stop("client", prepared["session_id"])
-        execute_trajectory(home, place, token, cancel, callback, **kwargs)
+        holding, actual = execute_trajectory(lift, start_z, home, place, token, cancel, callback, **kwargs)
         if transiting and failure == "position":
-            port.pose[0, 3] += .01
+            actual[0, 3] += .01
         if transiting and failure == "orientation":
-            port.pose[:3, :3] = port.pose[:3, :3] @ np.diag([-1, -1, 1])
+            actual[:3, :3] = actual[:3, :3] @ np.diag([-1, -1, 1])
+        return holding, actual
 
     def fail_query(*_args):
         raise ValueError("initial posture or placement FK unavailable")
 
-    port.execute_home_place_trajectory = fail_trajectory
+    port.execute_lift_home_place_stream = fail_trajectory
     if failure == "initial_query":
         port.initial_joints = fail_query
     if failure == "place_fk":
@@ -805,7 +871,7 @@ def test_automatic_suction_requires_valid_transit_targets_before_power_off(failu
         port.forward_kinematics = fail_place_fk
     with pytest.raises((RuntimeError, ValueError), match="home|place|trajectory|initial posture|canceled"):
         controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]}, feedback)
-    assert len(port.trajectories) <= (0 if failure in ("initial_query", "place_fk") else 1)
+    assert len(port.streams) <= (0 if failure in ("initial_query", "place_fk") else 1)
     assert controller.status()["state"] == "blocked"
     assert controller.status()["tool_power"]["voltage_v"] == 24
     assert ("power", False) not in port.operations
@@ -816,24 +882,20 @@ def test_automatic_suction_failure_blocks_session_without_retrying():
     feedback = lambda _event: None
     prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
                                    "grasp_id": "g1", "review_confirmed": True}, feedback)
-    execute = port.execute
+    def fail_at_contact(*_args, **_kwargs):
+        raise RuntimeError("contact segment failed")
 
-    def fail_at_contact(target, token, cancel, callback, *, command="movel", velocity_percent=None):
-        if velocity_percent == 5:
-            raise RuntimeError("contact segment failed")
-        execute(target, token, cancel, callback, command=command, velocity_percent=velocity_percent)
-
-    port.execute = fail_at_contact
+    port.execute_approach_contact_trajectory = fail_at_contact
     request = {"client_id": "client", "session_id": prepared["session_id"]}
     with pytest.raises(RuntimeError, match="contact segment failed"):
         controller.auto_suction(request, feedback)
     assert controller.status()["state"] == "blocked"
-    assert port.commands == ["movej_p", "movel"]
+    assert port.commands == ["movej_p"]
     assert controller.status()["tool_power"]["voltage_v"] == 24
     assert [operation for operation in port.operations if operation[0] == "power"] == [("power", True)]
     with pytest.raises(ValueError, match="preparation position"):
         controller.auto_suction(request, feedback)
-    assert port.commands == ["movej_p", "movel"]
+    assert port.commands == ["movej_p"]
 
 
 @pytest.mark.parametrize("fail_enabled", [True, False])
@@ -864,14 +926,14 @@ def test_automatic_suction_stop_during_lift_keeps_vacuum_on():
     controller, port, _obs, _config = motion_setup()
     prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
                                    "grasp_id": "g1", "review_confirmed": True}, lambda _event: None)
-    execute = port.execute
+    execute = port.execute_lift_home_place_stream
 
-    def stop_lift(target, token, cancel, callback, *, command="movel", velocity_percent=None):
-        if controller.status()["state"] == "lifting":
+    def stop_lift(lift, start_z, home, place, token, cancel, callback, **kwargs):
+        if controller.status()["state"] == "transiting_to_place":
             controller.stop("client", prepared["session_id"])
-        execute(target, token, cancel, callback, command=command, velocity_percent=velocity_percent)
+        return execute(lift, start_z, home, place, token, cancel, callback, **kwargs)
 
-    port.execute = stop_lift
+    port.execute_lift_home_place_stream = stop_lift
     with pytest.raises(RuntimeError, match="canceled"):
         controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]}, lambda _event: None)
     assert controller.status()["state"] == "blocked"
@@ -883,13 +945,13 @@ def test_automatic_suction_releases_power_after_lift_even_when_browser_disconnec
     controller, port, _obs, _config = motion_setup()
     prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
                                    "grasp_id": "g1", "review_confirmed": True}, lambda _event: None)
-    execute = port.execute
+    execute = port.execute_lift_home_place_stream
 
-    def disconnect(target, token, cancel, callback, *, command="movel", velocity_percent=None):
+    def disconnect(lift, start_z, home, place, token, cancel, callback, **kwargs):
         controller.detach("client")
-        execute(target, token, cancel, callback, command=command, velocity_percent=velocity_percent)
+        return execute(lift, start_z, home, place, token, cancel, callback, **kwargs)
 
-    port.execute = disconnect
+    port.execute_lift_home_place_stream = disconnect
     result = controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]}, lambda _event: None)
     assert result["state"] == "completed" and result["tool_power"]["voltage_v"] == 0
     assert port.operations[-2:] == [("power", False), ("movej", 13)]

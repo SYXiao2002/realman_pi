@@ -10,8 +10,11 @@ pytest.importorskip("rclpy")
 pytest.importorskip("realman_msgs")
 
 from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
 from realman_msgs.action import ExecuteMotion, ExecuteTrajectory
-from realman_msgs.srv import SetToolPower
+from realman_msgs.msg import MotionWaypoint
+from realman_msgs.srv import AppendTrajectoryWaypoints, SetToolPower
+from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 from pose6d_bridge.motion_ros import MotionExecutionError, MotionRosPort
@@ -453,6 +456,201 @@ def trajectory_result(status=GoalStatus.STATUS_SUCCEEDED, *, success=True,
     return SimpleNamespace(status=status, result=result)
 
 
+@pytest.mark.parametrize("holding", [True, False, None])
+@pytest.mark.parametrize("pose_source", ["topic", "service"])
+def test_lift_stream_waits_for_measured_clearance_then_appends_vacuum_branch(
+        monkeypatch, holding, pose_source):
+    import numpy as np
+    import threading
+
+    class PendingHandle:
+        accepted = True
+
+        def __init__(self):
+            self.result_future = Future(finished=False)
+
+        def get_result_async(self):
+            return self.result_future
+
+        def cancel_goal_async(self):
+            return Future(SimpleNamespace())
+
+    handle = PendingHandle()
+
+    class StreamingAction(Action):
+        def send_goal_async(self, goal):
+            self.goal = goal
+            return Future(handle)
+
+    action = StreamingAction(handle)
+    adapter, _stop = port(monkeypatch, Action(), timeout=.03)
+    adapter.trajectory_action = action
+    adapter.config.update({"timeout_sec": .2, "joint_tolerance_deg": .25})
+    adapter.state_timeout_sec = 1
+    start_ns = adapter.node.now_ns
+    home = np.array([10., 12., 106., -1., 55., 10.])
+    place = np.array([95.045, 11.965, 106.228, -1.437, 54.787, 10.14])
+    final_pose = np.eye(4)
+    final_pose[2, 3] = .4 if holding is True else .3
+    adapter._settled_joints = lambda: np.deg2rad(place if holding is True else home)
+    adapter.current = lambda: final_pose.copy()
+    requests = []
+    timer = {"now": 100.0, "sleeps": 0, "vacuum_samples": 0}
+    append_at = []
+    pose_polls = []
+
+    def append(client, request, **_kwargs):
+        if client is adapter.pose:
+            pose_polls.append(timer["sleeps"])
+            z = .24 if timer["sleeps"] < 3 else .28
+            adapter.node.now_ns = start_ns + timer["sleeps"] * 10_000_000
+            return SimpleNamespace(success=True, api2_status=0, pose_position_m=[0., 0., z])
+        requests.append(request)
+        append_at.append(timer["sleeps"])
+        handle.result_future.finish(trajectory_result(completed=4 if holding is True else 3))
+        return SimpleNamespace(success=True, submitted_waypoints=len(request.waypoints), message="appended")
+
+    adapter._service = append
+    monkeypatch.setattr("pose6d_bridge.motion_ros.time.monotonic", lambda: timer["now"])
+
+    def publish_pose(z, stamp_ns):
+        adapter.node.now_ns = stamp_ns
+        message = PoseStamped()
+        message.header.frame_id = "r/base_link"
+        message.header.stamp.sec, message.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
+        message.pose.position.z = z
+        adapter._current_pose_state(message)
+
+    def publish_vacuum(value, stamp_ns):
+        adapter.node.now_ns = stamp_ns
+        event = {"type": "vacuum_state", "arm": "r", "enabled": True, "available": True,
+                 "holding": value, "stamp_ns": stamp_ns, "stale_after_sec": .5}
+        adapter._vacuum_state_event(String(data=json.dumps(event)))
+
+    def advance(seconds):
+        timer["now"] += seconds
+        timer["sleeps"] += 1
+        # Two sensor samples arrive during lift motion, before measured clearance.
+        z = .28 if timer["sleeps"] >= 3 else .24
+        adapter.node.now_ns = start_ns + timer["sleeps"] * 10_000_000
+        if pose_source == "topic":
+            publish_pose(z, adapter.node.now_ns)
+        if timer["sleeps"] < 3:
+            assert not requests
+        if timer["sleeps"] >= 3 and holding is not None:
+            timer["vacuum_samples"] += 1
+            publish_vacuum(holding, adapter.node.now_ns + 1)
+
+    monkeypatch.setattr("pose6d_bridge.motion_ros.time.sleep", advance)
+    monkeypatch.setattr("pose6d_bridge.motion_ros.time.time", lambda: timer["now"])
+
+    lift_target = np.eye(4)
+    lift_target[2, 3] = .3
+    selected, actual = adapter.execute_lift_home_place_stream(
+        lift_target, .2, home, place, "lease-token", threading.Event(),
+        lambda _feedback: None, lift_velocity_percent=30, lift_blend_radius_percent=100,
+        home_velocity_percent=40, place_velocity_percent=25, home_blend_radius_percent=80,
+        minimum_lift_height_m=.08, vacuum_confirm_timeout_sec=.04,
+    )
+
+    assert selected is holding
+    np.testing.assert_allclose(actual, final_pose)
+    sent = action.goal
+    assert sent.allow_append is True and len(sent.waypoints) == 2
+    launch, lift = sent.waypoints
+    assert launch.command == lift.command == ExecuteTrajectory.Goal.MOVEL
+    assert launch.blend_radius_percent == lift.blend_radius_percent == 100
+    assert list(launch.pose_position_m) == pytest.approx([0., 0., .22])
+    assert list(lift.pose_position_m) == pytest.approx([0., 0., .3])
+    assert len(requests) == 1 and requests[0].final is True
+    assert pose_polls if pose_source == "service" else not pose_polls
+    route = "place" if holding is True else "home" if holding is False else "home_unknown"
+    assert any(f"branch={route}" in message for message in adapter.node.logs)
+    appended = requests[0].waypoints
+    assert appended[0].command == ExecuteTrajectory.Goal.MOVEJ
+    assert list(appended[0].joint_degrees) == pytest.approx(home)
+    assert appended[0].blend_radius_percent == (80 if holding is True else 0)
+    if holding is True:
+        assert len(appended) == 2
+        assert appended[1].command == ExecuteTrajectory.Goal.MOVEJ
+        assert list(appended[1].joint_degrees) == pytest.approx(place)
+        assert appended[1].blend_radius_percent == 0
+        assert timer["vacuum_samples"] >= 2
+    else:
+        assert len(appended) == 1
+        assert timer["vacuum_samples"] >= (2 if holding is False else 0)
+    assert adapter.action_uncertain() is False
+
+
+def test_lift_stream_timeout_cancels_before_stop_and_retains_primary_failure(monkeypatch):
+    import numpy as np
+    import threading
+
+    class PendingHandle:
+        accepted = True
+
+        def __init__(self):
+            self.result_future = Future(finished=False)
+            self.cancel_count = 0
+
+        def get_result_async(self):
+            return self.result_future
+
+        def cancel_goal_async(self):
+            self.cancel_count += 1
+            return Future(SimpleNamespace())
+
+    handle = PendingHandle()
+
+    class StreamingAction(Action):
+        def send_goal_async(self, goal):
+            self.goal = goal
+            return Future(handle)
+
+    adapter, _stop = port(monkeypatch, Action(), timeout=.03)
+    adapter.trajectory_action = StreamingAction(handle)
+    adapter.config["timeout_sec"] = .2
+    timer = {"now": 100.0, "sleeps": 0}
+    start_ns = adapter.node.now_ns
+    monkeypatch.setattr("pose6d_bridge.motion_ros.time.monotonic", lambda: timer["now"])
+
+    def read_pose(client, request, **_kwargs):
+        assert client is adapter.pose
+        return SimpleNamespace(success=True, api2_status=0, pose_position_m=[0., 0., .2])
+
+    adapter._service = read_pose
+    stop_saw_cancel = []
+    interrupt = adapter.interrupt
+
+    def interrupt_after_cancel():
+        stop_saw_cancel.append(cancel.is_set())
+        interrupt()
+
+    adapter.interrupt = interrupt_after_cancel
+
+    def advance(seconds):
+        timer["now"] += seconds
+        timer["sleeps"] += 1
+        adapter.node.now_ns = start_ns + timer["sleeps"] * 10_000_000
+
+    monkeypatch.setattr("pose6d_bridge.motion_ros.time.sleep", advance)
+    cancel = threading.Event()
+    lift_target = np.eye(4)
+    lift_target[2, 3] = .3
+
+    with pytest.raises(TimeoutError, match="last measured Z delta=0.000 m"):
+        adapter.execute_lift_home_place_stream(
+            lift_target, .2, [0.] * 6, [1.] * 6, "lease-token", cancel,
+            lambda _feedback: None, lift_velocity_percent=30, lift_blend_radius_percent=100,
+            home_velocity_percent=40, place_velocity_percent=25, home_blend_radius_percent=80,
+            minimum_lift_height_m=.08, vacuum_confirm_timeout_sec=.04,
+        )
+
+    assert cancel.is_set()
+    assert stop_saw_cancel == [True]
+    assert handle.cancel_count == 1
+
+
 def test_home_place_trajectory_blends_home_and_stops_at_verified_place(monkeypatch):
     import numpy as np
     import threading
@@ -482,6 +680,40 @@ def test_home_place_trajectory_blends_home_and_stops_at_verified_place(monkeypat
     assert adapter.action_uncertain() is False
 
 
+def test_approach_contact_trajectory_blends_second_prepare_and_stops_at_contact(monkeypatch):
+    import numpy as np
+    import threading
+
+    action = Action(Handle(trajectory_result(completed=2)))
+    adapter, _stop = port(monkeypatch, Action())
+    adapter.trajectory_action = action
+    adapter.config["timeout_sec"] = 10
+    approach, contact = np.eye(4), np.eye(4)
+    approach[:3, 3] = [.1, .2, .3]
+    contact[:3, 3] = [.1, .2, .285]
+    adapter.current = lambda: contact.copy()
+
+    actual = adapter.execute_approach_contact_trajectory(
+        approach, contact, "lease-token", threading.Event(), lambda _feedback: None,
+        approach_velocity_percent=90, approach_blend_radius_percent=75,
+        contact_velocity_percent=20)
+
+    np.testing.assert_allclose(actual, contact)
+    goal = action.goal
+    assert goal.reference_type == ExecuteTrajectory.Goal.BASE
+    assert goal.task_token == "lease-token" and goal.timeout_sec == 20
+    assert len(goal.waypoints) == 2
+    approach_waypoint, contact_waypoint = goal.waypoints
+    assert approach_waypoint.command == contact_waypoint.command == ExecuteTrajectory.Goal.MOVEL
+    assert list(approach_waypoint.pose_position_m) == pytest.approx([.1, .2, .3])
+    assert approach_waypoint.velocity_percent == 90
+    assert approach_waypoint.blend_radius_percent == 75
+    assert list(contact_waypoint.pose_position_m) == pytest.approx([.1, .2, .285])
+    assert contact_waypoint.velocity_percent == 20
+    assert contact_waypoint.blend_radius_percent == 0
+    assert adapter.action_uncertain() is False
+
+
 @pytest.mark.parametrize(("completed", "readback", "message"), [
     (1, [95.045, 11.965, 106.228, -1.437, 54.787, 10.14], "both waypoints"),
     (2, [95.5, 11.965, 106.228, -1.437, 54.787, 10.14], "joint readback"),
@@ -502,6 +734,40 @@ def test_home_place_trajectory_rejects_partial_or_inaccurate_place(
             [10., 12., 106., -1., 55., 10.], place, "lease-token", threading.Event(),
             lambda _feedback: None, home_velocity_percent=30, place_velocity_percent=20,
             home_blend_radius_percent=5)
+
+
+def test_approach_contact_trajectory_blends_preparation_pose_and_stops_at_contact(monkeypatch):
+    import numpy as np
+    import threading
+
+    action = Action(Handle(trajectory_result(completed=2)))
+    adapter, _stop = port(monkeypatch, Action())
+    adapter.trajectory_action = action
+    adapter.config["timeout_sec"] = 10
+    approach, contact = np.eye(4), np.eye(4)
+    approach[:3, 3] = [.1, .2, .3]
+    contact[:3, 3] = [.1, .2, .285]
+    adapter.current = lambda: contact.copy()
+
+    actual = adapter.execute_approach_contact_trajectory(
+        approach, contact, "lease-token", threading.Event(), lambda _feedback: None,
+        approach_velocity_percent=90, approach_blend_radius_percent=75,
+        contact_velocity_percent=20)
+
+    np.testing.assert_allclose(actual, contact)
+    goal = action.goal
+    assert goal.reference_type == ExecuteTrajectory.Goal.BASE
+    assert goal.task_token == "lease-token" and goal.timeout_sec == 20
+    assert len(goal.waypoints) == 2
+    approach_waypoint, contact_waypoint = goal.waypoints
+    assert approach_waypoint.command == contact_waypoint.command == ExecuteTrajectory.Goal.MOVEL
+    assert list(approach_waypoint.pose_position_m) == pytest.approx([.1, .2, .3])
+    assert approach_waypoint.velocity_percent == 90
+    assert approach_waypoint.blend_radius_percent == 75
+    assert list(contact_waypoint.pose_position_m) == pytest.approx([.1, .2, .285])
+    assert contact_waypoint.velocity_percent == 20
+    assert contact_waypoint.blend_radius_percent == 0
+    assert adapter.action_uncertain() is False
 
 
 def test_motion_path_checks_workspace_without_ik_service(monkeypatch):
