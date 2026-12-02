@@ -8,7 +8,6 @@ import json
 import math
 import os
 from pathlib import Path
-import random
 import struct
 import threading
 import time
@@ -33,7 +32,8 @@ from grasp_bridge.profiles import camera_identity, default_config_root, load_pro
 from grasp_bridge.rgbd import image_array, rectify_color, register_depth, validate_timing
 from grasp_protocol.wire import MAX_MESSAGE_BYTES, packb, unpackb
 from pose6d.geometry import configured_transform, suction_pose, tcp_target
-from pose6d.continuous import MissedTargetCooldown, batch_rejection_summary, no_candidate_action
+from pose6d.continuous import (MissedTargetCooldown, batch_rejection_summary, no_candidate_action,
+                               select_highest_suction_candidate)
 from pose6d.motion import MotionController, validate_config
 from pose6d.observation import ObservationStore
 from pose6d.scoring import assess_prepare_pose
@@ -121,7 +121,6 @@ class PoseBridge(Node):
         self.continuous_last = {"type": "pose6d_continuous_status", "state": "idle", "run_id": "",
                                 "cycle": 0, "success_count": 0, "miss_count": 0, "empty_count": 0,
                                 "message": "持续吸取未运行"}
-        self.continuous_rng = random.SystemRandom()
         wapr_reliability = self.settings.get("wapr_reliability", {})
         if not isinstance(wapr_reliability, dict):
             raise ValueError("wapr_reliability must be a mapping")
@@ -566,14 +565,16 @@ class PoseBridge(Node):
                     continue
 
                 run["consecutive_agitations"] = 0
-                selected = self.continuous_rng.choice(eligible)
+                selected = select_highest_suction_candidate(eligible)
                 instance_id = selected["instance_id"]
                 grasp_id = selected["suction_grasp_id"]
                 run["target_instance_id"] = instance_id
                 screening_note = (f"；screening={selected['screening_status']}（诊断信息）"
                                   if selected.get("screening_status") != "pass_screening" else "")
+                contact_z_mm = selected["suction_contact_z_base_m"] * 1000.0
                 self._continuous_update(run, stage="select_target",
-                                        message=(f"第 {cycle} 轮：随机选择 {instance_id} / 吸取位 {grasp_id}"
+                                        message=(f"第 {cycle} 轮：按 BASE 接触点 Z {contact_z_mm:.1f} mm 优先选择 "
+                                                 f"{instance_id} / 吸取位 {grasp_id}"
                                                  f"{screening_note}"))
                 if self.continuous_stop.is_set():
                     break
@@ -1565,9 +1566,14 @@ class PoseBridge(Node):
                         selection_config=selection_config,
                         base_frame=self.profile["base_frame"])
                     checks = [grasp for grasp in checks if self._has_reviewable_suction(grasp)]
+                    T_base_camera = np.asarray(obs["T_base_camera"], dtype=np.float64)
+                    for grasp in checks:
+                        T_base_contact = (T_base_camera
+                                          @ np.asarray(grasp["T_camera_contact"], dtype=np.float64))
+                        grasp["suction_contact_z_base_m"] = float(T_base_contact[2, 3])
                     entry["_screened_grasps"] = checks
                     entry["suction_screening_rejections"] = discarded
-                    ready = min(checks, key=lambda grasp: grasp["joint_travel_score_deg"], default=None)
+                    ready = select_highest_suction_candidate(checks)
                     entry["suction_candidate_ready"] = ready is not None
                     entry["suction_ready"] = ready is not None
                     if ready is not None:
@@ -1575,6 +1581,7 @@ class PoseBridge(Node):
                         entry["suction_grasp_id"] = ready["grasp_id"]
                         entry["suction_roll_degrees"] = ready["roll_degrees"]
                         entry["suction_joint_travel_score_deg"] = ready["joint_travel_score_deg"]
+                        entry["suction_contact_z_base_m"] = ready["suction_contact_z_base_m"]
                         entry["suction_collision_status"] = ready["suction_collision"]["status"]
                         entry["suction_collision_reason"] = ready["suction_collision"].get("reason")
                     else:

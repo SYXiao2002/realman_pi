@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from pose6d.continuous import batch_rejection_summary, no_candidate_action
+from pose6d.continuous import (batch_rejection_summary, no_candidate_action,
+                               select_highest_suction_candidate)
 
 
 def low_pose():
@@ -80,6 +81,21 @@ def test_batch_rejection_summary_shows_each_failed_roll_stage():
         "准备位 IK 无解：90°、135°）")
 
 
+def test_highest_base_contact_candidate_wins_then_joint_travel_breaks_height_ties():
+    candidates = [
+        {"instance_id": "lower", "suction_contact_z_base_m": .3,
+         "suction_joint_travel_score_deg": 1.},
+        {"instance_id": "high_slow", "suction_contact_z_base_m": .5,
+         "suction_joint_travel_score_deg": 80.},
+        {"instance_id": "high_fast", "suction_contact_z_base_m": .5,
+         "suction_joint_travel_score_deg": 12.},
+    ]
+
+    selected = select_highest_suction_candidate(candidates)
+
+    assert selected["instance_id"] == "high_fast"
+
+
 def make_runner(rows=None, *, detection=True):
     pytest.importorskip("rclpy")
     pytest.importorskip("realman_msgs")
@@ -98,7 +114,7 @@ def make_runner(rows=None, *, detection=True):
         }),
         motion_config={"lease_ttl_sec": 15., "service_timeout_sec": 3., "timeout_sec": 10.},
         continuous_lock=threading.RLock(), continuous_stop=threading.Event(), continuous_run=run,
-        continuous_last={}, continuous_rng=SimpleNamespace(choice=lambda rows: rows[0]),
+        continuous_last={},
         observation_owner="client", active_review_client="client", owner_lock=threading.Lock(),
         disconnected_clients=set(), connected_clients={"client"}, busy=busy,
         store=SimpleNamespace(clear=lambda: operations.append("clear"),
@@ -220,7 +236,8 @@ def test_agitation_clears_old_position_cooldown_and_eligible_scene_resets_limit(
 
     good = {"status": "ok", "pose_reliable": True, "selection_status": "eligible",
             "suction_ready": True, "suction_grasp_id": "top", "instance_id": "instance",
-            "T_camera_object": np.eye(4).tolist(), "screening_status": "pass_screening"}
+            "T_camera_object": np.eye(4).tolist(), "screening_status": "pass_screening",
+            "suction_contact_z_base_m": .3, "suction_joint_travel_score_deg": 1.}
     bridge, run, _events, ops = make_runner()
     bridge.batch_infer = lambda *a: {"results": [low_pose() if run["cycle"] == 2 else good]}
     bridge.select_batch_result = lambda *a: {"result_id": "result"}

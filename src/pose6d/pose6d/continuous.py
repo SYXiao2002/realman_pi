@@ -121,6 +121,15 @@ def batch_rejection_summary(results):
     return "；".join(summaries) or "WAPR 未返回具体淘汰原因"
 
 
+def select_highest_suction_candidate(candidates):
+    """Prefer the highest BASE-frame contact point, then lower joint travel."""
+    return min(candidates, key=lambda item: (
+        -float(item["suction_contact_z_base_m"]),
+        float(item.get("suction_joint_travel_score_deg", item.get("joint_travel_score_deg"))),
+        str(item.get("instance_id") or item.get("grasp_id", "")),
+    ), default=None)
+
+
 class MissedTargetCooldown:
     """Temporarily exclude recently missed targets by their BASE-frame pose."""
 

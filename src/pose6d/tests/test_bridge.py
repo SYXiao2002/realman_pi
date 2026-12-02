@@ -290,9 +290,11 @@ def test_batch_infer_gates_reliability_before_screening_and_keeps_unknown_collis
     mesh.write_text("v 0 0 0\nv .01 0 0\nv 0 .01 0\nf 1 2 3\n")
     annotation = {"grasps": [{"grasp_id": "top"}]}
     store = ObservationStore()
+    T_base_camera = np.eye(4)
+    T_base_camera[2, 3] = .2
     oid = store.freeze(rgb=np.zeros((8, 8, 3), np.uint8), depth_m=np.ones((8, 8), np.float32),
                        K=np.eye(3), timestamp_ns=1, camera_frame="camera", object_id="eu_plug",
-                       T_base_camera=np.eye(4), joint_positions_rad=np.zeros(6))
+                       T_base_camera=T_base_camera, joint_positions_rad=np.zeros(6))
     masks = {}
     for index in range(2):
         mask = np.zeros((8, 8), np.uint8)
@@ -332,14 +334,21 @@ def test_batch_infer_gates_reliability_before_screening_and_keeps_unknown_collis
                           "timings": {"registration_ms": 20.}})
 
     monkeypatch.setattr("websockets.sync.client.connect", lambda *_args, **_kwargs: BackendSocket())
+    camera_contact = np.eye(4)
+    camera_contact[2, 3] = .05
     good = {"grasp_id": "top", "workspace_valid": True,
             "pregrasp_ik": {"checked": True, "reachable": True},
             "analytic_ik": {"checked": True, "reachable": True},
             "suction_collision": {"status": "unknown"},
-            "joint_travel_score_deg": 12.0, "roll_degrees": 45}
+            "joint_travel_score_deg": 12.0, "roll_degrees": 45,
+            "T_camera_contact": camera_contact.tolist()}
+    lower_contact = np.eye(4)
+    lower_candidate = {**good, "grasp_id": "lower", "joint_travel_score_deg": 1.0,
+                       "T_camera_contact": lower_contact.tolist()}
     screened = []
     monkeypatch.setattr("pose6d_bridge.node.screen_suction_grasps",
-                        lambda *_args, **_kwargs: (screened.append("called") or [good], []))
+                        lambda *_args, **_kwargs: (screened.append("called") or
+                                                   [good, lower_candidate], []))
     bridge = SimpleNamespace(
         store=store,
         models={"eu_plug": {"model_sha256": "hash", "annotation": annotation,
@@ -363,6 +372,7 @@ def test_batch_infer_gates_reliability_before_screening_and_keeps_unknown_collis
     assert first["suction_candidate_ready"] is True
     assert first["suction_ready"] is True and first["suction_grasp_id"] == "top"
     assert first["selection_status"] == "eligible"
+    assert first["suction_contact_z_base_m"] == pytest.approx(.25)
     assert first["suction_collision_status"] == "unknown"
     assert np.asarray(first["T_camera_object"]).shape == (4, 4)
     from pose6d.continuous import MissedTargetCooldown
@@ -509,7 +519,7 @@ def test_continuous_runner_treats_empty_scene_as_a_cycle_and_honors_stop():
                            "empty_scene_wait_sec": .01, "service_retry_wait_sec": .01,
                            "maximum_consecutive_service_failures": 3},
         continuous_lock=threading.RLock(), continuous_stop=continuous_stop,
-        continuous_run=run, continuous_last={}, continuous_rng=None,
+        continuous_run=run, continuous_last={},
         observation_owner="client", active_review_client="client", owner_lock=threading.Lock(),
         disconnected_clients=set(), connected_clients={"client"}, motion=motion, busy=busy,
         store=SimpleNamespace(clear=lambda: None), events=emitted,
@@ -550,7 +560,7 @@ def test_continuous_fault_status_keeps_watchdog_cause_and_failed_stage():
                            "empty_scene_wait_sec": .01, "service_retry_wait_sec": .01,
                            "maximum_consecutive_service_failures": 3},
         continuous_lock=threading.RLock(), continuous_stop=threading.Event(),
-        continuous_run=run, continuous_last={}, continuous_rng=SimpleNamespace(choice=lambda rows: rows[0]),
+        continuous_run=run, continuous_last={},
         observation_owner="client", active_review_client="client", owner_lock=threading.Lock(),
         disconnected_clients=set(), connected_clients={"client"}, motion=motion, busy=busy,
         store=SimpleNamespace(get=lambda _oid: {"T_base_camera": np.eye(4)}, clear=lambda: None),
@@ -561,7 +571,8 @@ def test_continuous_fault_status_keeps_watchdog_cause_and_failed_stage():
         batch_infer=lambda *_args: {"type": "pose6d_batch_result", "results": [{
             "status": "ok", "pose_reliable": True, "suction_ready": True, "selection_status": "eligible",
             "suction_grasp_id": "g1", "instance_id": "instance", "screening_status": "pass_screening",
-            "T_camera_object": np.eye(4).tolist(),
+            "T_camera_object": np.eye(4).tolist(), "suction_contact_z_base_m": .3,
+            "suction_joint_travel_score_deg": 1.,
         }]},
         select_batch_result=lambda *_args: {"type": "pose6d_result", "result_id": "result"},
         emit=lambda client, request, event: emitted.append((client, request, event)),
