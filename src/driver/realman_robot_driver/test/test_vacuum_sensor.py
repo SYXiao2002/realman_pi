@@ -19,6 +19,7 @@ def test_deployment_enables_right_npn_sensor_and_reserves_left():
     # deployment requirements. Port selection is exercised separately below.
     assert right.enabled and right.io == 1 and right.active_level == 0
     assert right.requires_tool_power
+    assert right.publish_rate_hz == 20.0
     assert not VacuumSensorConfig.from_yaml(str(CONFIG), "l").enabled
     assert not VacuumSensorConfig.from_yaml(str(CONFIG), "m").enabled
 

@@ -2,7 +2,7 @@
 # Keys select the IO-owning arm /l, /m or /r. Each driver reads only its own arm.
 # Read-only monitoring: configure the controller port as a general digital input
 # before enabling. No IO mode/output or vacuum valve is changed by the driver.
-publish_rate_hz: 5.0
+publish_rate_hz: 20.0
 arms:
   l:
     enabled: false       # Enable after the left sensor is installed.
