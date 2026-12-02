@@ -632,12 +632,16 @@ class MotionController:
             if not self._guard(expected_session=session):
                 return None
         except Exception as exc:
+            if self.cancel.is_set():
+                return None
             detail = "watchdog validation failed: " + self._exception_detail(exc)
             with self.lock:
                 # Remote replies can arrive after close/release and even after
                 # the next cycle starts. Only the session/token checked may fail.
                 if (self.session is not session or session.get("closing")
                         or session.get("token") != token):
+                    return None
+                if self.cancel.is_set():
                     return None
                 if not self.cancel_reason:
                     self.cancel_reason = detail

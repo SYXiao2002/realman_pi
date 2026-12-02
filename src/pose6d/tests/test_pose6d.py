@@ -948,6 +948,23 @@ def test_motion_watchdog_preserves_validation_exception_as_cancel_reason():
     assert port.interrupted == 1
 
 
+def test_motion_watchdog_ignores_expected_lease_revocation_during_stop():
+    controller, port, _obs, _config = motion_setup()
+    prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
+                                   "grasp_id": "g1", "review_confirmed": True}, lambda _event: None)
+
+    def revoked_during_validation(_token):
+        controller.cancel.set()
+        raise ValueError("driver task lease status is not valid: token was revoked by stop")
+
+    port.validate = revoked_during_validation
+
+    assert controller.tick() is None
+    assert controller.status()["cancel_reason"] == ""
+    assert controller.status()["state"] == "ready"
+    assert controller.status()["session_id"] == prepared["session_id"]
+
+
 def test_motion_does_not_stop_or_poison_another_owner_when_lease_is_refused():
     controller, port, _obs, _config = motion_setup()
     port.acquire = lambda *_args: (_ for _ in ()).throw(ValueError("arm already has another owner"))
