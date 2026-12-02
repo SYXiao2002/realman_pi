@@ -19,6 +19,7 @@
 .pose-instance[data-suction-ready="true"] .pose-instance-id, .pose-instance[data-suction-ready="true"] .pose-instance-ready { color: #166534; font-weight: 750; }
 .pose-instance[data-pose-reliable="false"] .pose-instance-id, .pose-instance-unreliable { color: #7b8582; font-weight: 700; }
 .pose-instance-screening-warning { color: #9a5a08; font-weight: 700; }
+.pose-instance-rejection-details { display: block; margin-top: 3px; white-space: pre-line; font-weight: 600; }
 .pose-instance[data-suction-ready="true"]:hover:not(:disabled), .pose-instance[data-suction-ready="true"][data-selected="true"] { background: #d8f0df; color: #14532d; }
 .pose-instance:disabled { color: #7b8582; cursor: not-allowed; }
 .pose-batch-score-preview { display: block; width: min(100%, 320px); height: auto; margin-top: 6px; border-radius: 4px; }

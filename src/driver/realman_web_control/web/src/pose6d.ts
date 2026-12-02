@@ -21,6 +21,72 @@ continuousPanel.innerHTML = `<div><strong>持续吸取</strong><span id="continu
 document.querySelector("#state")!.after(continuousPanel);
 document.querySelector("#auto-vacuum")!.textContent = "提升后读取真空开关：确认吸住则回初始姿态、放置、关吸盘并回初始姿态；明确未吸住则关吸盘、回初始姿态，并对该目标短暂冷却；真空状态未知时暂停循环。";
 const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+function explainSuctionRejection(item: Message): string[] {
+  const fmt = (value: unknown, digits = 1) => typeof value === "number" && Number.isFinite(value)
+    ? value.toFixed(digits) : "未知";
+  const angleList = (values: unknown) => Array.isArray(values) && values.length
+    ? `${values.map(value => `${value}°`).join("、")}` : "0 个";
+  const rollDetails = (details: Message) => {
+    const rolls = details.roll_rejections || {};
+    const parts = [
+      ["prepare_workspace_invalid_rolls", "准备位工作区未通过"],
+      ["contact_ik_unreachable_rolls", "接触位 IK 无解"],
+      ["prepare_ik_unreachable_rolls", "准备位 IK 无解"],
+      ["invalid_ik_joint_solution_rolls", "IK 关节解无效"],
+    ].flatMap(([key, label]) => {
+      const values = rolls[key];
+      return Array.isArray(values) && values.length ? [`${label} ${angleList(values)}`] : [];
+    });
+    return parts.length ? parts.join("；") : "各旋转角均未通过接触位与准备位可达性检查";
+  };
+  if (item.pose_reliable === false) {
+    const threshold = fmt(item.reliability_threshold, 3);
+    const score = fmt(item.within_group, 3);
+    return [`WAPR 位姿可靠性筛选：within_group ${score} < 阈值 ${threshold}，位姿被淘汰，未进入吸盘检查`];
+  }
+  if (item.selection_status === "unavailable") {
+    const reason = String(item.selection_reason || "");
+    if (reason === "SUCTION_ANNOTATION_UNAVAILABLE") return ["吸盘标注筛选：模型没有可用标注，未生成吸取候选"];
+    if (reason === "SUCTION_DISABLED_FOR_MODEL") return ["模型配置筛选：该物体已禁用吸取，未执行候选可达性检查"];
+    if (reason === "SUCTION_MOTION_DISABLED") return ["运动配置筛选：吸取运动未启用，未执行候选可达性检查"];
+    if (reason === "CONTROLLER_SOFT_LIMITS_UNAVAILABLE") {
+      return [`控制器限位检查：未取得实时软限位或采集关节参考，候选检查未完成（${item.suction_block_reason || "原因未知"}）`];
+    }
+    if (reason === "SUCTION_CHECK_UNAVAILABLE") return [`吸取 IK 检查：检查未能完成，不能据此判定候选不合格（${item.suction_block_reason || "原因未知"}）`];
+    return [`吸取候选筛选未完成：${item.suction_block_reason || reason || "配置或检查不可用"}`];
+  }
+  const rejected = Array.isArray(item.suction_screening_rejections) ? item.suction_screening_rejections : [];
+  const descriptions = rejected.map((row: Message) => {
+    const id = row.grasp_id ? `吸取位 ${row.grasp_id}：` : "吸取位：";
+    switch (row.reason) {
+      case "ANNOTATION_DEPRECATED": return `${id}标注筛选，已人工标记为弃用`;
+      case "NO_SUCTION_ANNOTATIONS": return "吸盘标注筛选：模型没有任何已配置的接触位，无法开始候选检查";
+      case "INVALID_CONTACT_OR_PREPARE_POSE": return `${id}接触位/准备位计算，接触标注几何无效`;
+      case "DOWN_ANGLE_EXCEEDED": return `${id}下压角筛选，${fmt(row.down_angle_deg)}° 超过上限 ${fmt(row.maximum_down_angle_deg)}°`;
+      case "PREPARE_WORKSPACE_INVALID": return `${id}准备位工作区筛选，${row.workspace_reason || "准备 TCP 或吸盘本体越界"}`;
+      case "SUCTION_PATH_COLLISION": {
+        const collision = row.suction_collision || {};
+        const pixels = Number.isFinite(collision.collision_pixels) ? `，碰撞像素 ${collision.collision_pixels}` : "";
+        return `${id}吸取通道碰撞筛选，${collision.reason || "检测到明确碰撞"}${pixels}`;
+      }
+      case "SUCTION_CHECK_UNAVAILABLE": {
+        const failures = Array.isArray(row.check_failures) ? row.check_failures : [];
+        const reasons = failures.map((failure: Message) => {
+          const stage = failure.stage === "contact_ik" ? "接触位 IK" : "准备位 IK";
+          return `${stage} ${failure.roll_degrees}° 检查失败（${failure.reason}）`;
+        });
+        return `${id}IK 可达性检查阶段未完成，不能据此判定姿态不合格${reasons.length ? `：${reasons.join("；")}` : `（${(row.check_errors || []).join("、") || "检查服务不可用"}）`}`;
+      }
+      case "NO_ROLL_WITH_CONTACT_AND_PREPARE_IK":
+        return `${id}局部旋转与可达性筛选，8 种 roll 均未同时通过；${rollDetails(row)}`;
+      case "CONTROLLER_LIMITS_OR_JOINT_REFERENCE_INVALID": return `${id}控制器限位/采集关节参考校验，输入无效`;
+      case "MISSING_BASE_CAMERA": return `${id}坐标变换检查，缺少采集时 BASE-相机变换`;
+      default: return `${id}筛选环节 ${row.reason || "未知"}${row.workspace_reason ? `：${row.workspace_reason}` : ""}`;
+    }
+  });
+  if (descriptions.length) return descriptions;
+  return ["逐位淘汰明细未返回；请检查本轮 WAPR 诊断数据"];
+}
 const vacuumIndicators = new VacuumIndicators(el("vacuum-status"));
 const canvas = el<HTMLCanvasElement>("viewer"), renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -230,7 +296,7 @@ let toolPowerSetPending = "", toolPowerSetRequested: boolean | null = null;
 let toolPowerStatusPending = "", toolPowerError = "";
 let continuousRunId = "", continuousStartRequest = "", continuousStatusRequest = "";
 let continuousStarting = false, continuousActive = false, continuousState = "idle";
-let continuousCounts = { success: 0, miss: 0, empty: 0, cooled: 0, target: "" };
+let continuousCounts = { success: 0, miss: 0, empty: 0, cooled: 0, agitation: 0, target: "" };
 const state = (text: string, error = false) => { el("state").textContent = text; el("state").dataset.error = String(error); };
 function applyContinuousStatus(message: Message) {
   if (message.run_id && (continuousRunId === "" || message.run_id === continuousRunId)) {
@@ -241,11 +307,13 @@ function applyContinuousStatus(message: Message) {
   if (message.miss_count != null) continuousCounts.miss = Number(message.miss_count) || 0;
   if (message.empty_count != null) continuousCounts.empty = Number(message.empty_count) || 0;
   if (message.cooled_count != null) continuousCounts.cooled = Number(message.cooled_count) || 0;
+  if (message.agitation_count != null) continuousCounts.agitation = Number(message.agitation_count) || 0;
   if (message.target_instance_id != null) continuousCounts.target = String(message.target_instance_id || "");
   continuousStarting = false;
   continuousActive = ["starting", "running", "stopping"].includes(continuousState);
   const stages: Record<string, string> = { capture: "采集", segment: "YOLO / SAM2", wapr_batch: "WAPR batch",
     no_target: "等待目标", no_candidate: "等待可用位姿", vision_retry: "视觉重试", select_target: "随机选目标",
+    agitation_check: "柔振条件检查", agitating: "柔振打散", agitation_settling: "等待物料稳定",
     prepare: "移动准备位", suction: "接近与吸取", close_cycle: "关闭运动会话", cycle_complete: "周期完成",
     stopped: "已停止", fault: "故障暂停" };
   const label = continuousState === "running" ? `运行中 · 第 ${message.cycle || 0} 轮 · ${stages[message.stage] || "准备中"}`
@@ -257,12 +325,17 @@ function applyContinuousStatus(message: Message) {
   el("continuous-status").dataset.state = continuousState;
   el("continuous-detail").textContent = String(message.message || "持续吸取未运行");
   el("continuous-counts").textContent = `成功 ${continuousCounts.success} · 未吸住 ${continuousCounts.miss} · 空周期 ${continuousCounts.empty}`
+    + ` · 柔振 ${continuousCounts.agitation}`
     + (continuousCounts.cooled ? ` · 冷却跳过 ${continuousCounts.cooled}` : "")
     + (continuousCounts.target ? ` · 目标 ${continuousCounts.target}` : "");
   const button = el<HTMLButtonElement>("continuous-toggle");
   button.textContent = continuousActive ? (continuousState === "stopping" ? "正在停止…" : "停止持续吸取") : "开始持续吸取";
   button.classList.toggle("danger", continuousActive);
   button.disabled = continuousStarting || continuousState === "stopping" || !socket || socket.readyState !== WebSocket.OPEN;
+  if (message.stage === "agitating") {
+    clearObservation();
+    el("observation").textContent = "柔振改变了物料位置，等待重新采集";
+  }
   update();
 }
 function requestContinuousStatus() {
@@ -282,7 +355,7 @@ function startOrStopContinuous() {
   // A new run gets a new backend identity; do not filter its frame events by
   // the previous run's id after a stop or fault.
   continuousRunId = "";
-  continuousCounts = { success: 0, miss: 0, empty: 0, cooled: 0, target: "" };
+  continuousCounts = { success: 0, miss: 0, empty: 0, cooled: 0, agitation: 0, target: "" };
   continuousStarting = true;
   continuousStartRequest = crypto.randomUUID();
   state("正在启动持续吸取…"); update();
@@ -766,8 +839,8 @@ function connect() {
             btn.append(screening);
           } else if (item.selection_status === "no_candidate" || item.selection_status === "unavailable") {
             const rejected = document.createElement("span");
-            rejected.className = "pose-instance-screening-warning";
-            rejected.textContent = ` · 无可用吸取候选：${item.suction_block_reason || item.selection_reason || "筛选未通过"}`;
+            rejected.className = "pose-instance-screening-warning pose-instance-rejection-details";
+            rejected.textContent = explainSuctionRejection(item).map(reason => `淘汰明细：${reason}`).join("\n");
             btn.append(rejected);
           }
           if (item.score_preview_available === true && item.archive_status === "complete"
@@ -787,6 +860,8 @@ function connect() {
           ? `${item.instance_id} · within_group ${item.within_group} 低于可靠性阈值 ${item.reliability_threshold}：位姿已淘汰，不参与后续吸取筛选`
           : item.suction_ready === true
           ? `${item.instance_id} · ${item.suction_grasp_id || "存在可用吸取方式"}：接触位和准备位 IK 可达、workspace 通过、吸取通道 ${item.suction_collision_status || "unknown"}、roll=${item.suction_roll_degrees}° · 自动模式可选${item.screening_status && item.screening_status !== "pass_screening" ? ` · screening=${item.screening_status}（仅诊断）` : ""}`
+          : item.selection_status === "no_candidate" || item.selection_status === "unavailable"
+          ? `${item.instance_id}\n${explainSuctionRejection(item).join("\n")}`
           : `${item.instance_id} · 点击加载该 WAPR 位姿并审阅吸取方式`;
         btn.onclick = () => {
           if (item.status !== "ok" || item.selection_status === "deprecated") return;
