@@ -113,6 +113,36 @@ test("continuous suction uses the selected WAPR OBJ and streams fresh frames", a
   await expect(page.locator("#observation")).toContainText("欧规插头 1124");
 });
 
+test("continuous agitation clears stale scene and shows settling and pulse count", async ({ page }) => {
+  await page.goto("6d_pose.html");
+  await page.locator("#continuous-toggle").click();
+  const start = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
+  const emit = async (data: any) => page.evaluate(data => (window as any).poseSocket.emit(data), {
+    request_id: start.request_id, run_id: "run-agitation", ...data,
+  });
+  await emit({ type: "pose6d_continuous_status", state: "running", stage: "capture", cycle: 1 });
+  await emit({ type: "pose6d_capture", observation_id: "old-scene", object_id: "eu_plug",
+    rgb: "data:image/png;base64,AAAA", depth: "data:image/png;base64,AAAA",
+    profile: "right_wrist", width: 1, height: 1, camera_frame: "camera", calibration: "available" });
+  await expect(page.locator("#rgb")).toHaveAttribute("src", /data:image/);
+  await emit({ type: "pose6d_continuous_status", state: "running", stage: "agitating", cycle: 1,
+    agitation_count: 1, consecutive_agitations: 1, agitation_pulse_ms: 20,
+    message: "第 1 轮：没有可选目标；实例 #0：位姿可靠性筛选未通过（within_group 8.750 < 10.000）；已发送柔振 20 ms" });
+  await expect(page.locator("#continuous-status")).toContainText("柔振打散");
+  await expect(page.locator("#continuous-detail")).toContainText("实例 #0：位姿可靠性筛选未通过（within_group 8.750 < 10.000）");
+  await expect(page.locator("#continuous-counts")).toContainText("柔振 1");
+  await expect(page.locator("#observation")).toContainText("等待重新采集");
+  expect(await page.locator("#rgb").getAttribute("src")).toBeNull();
+  await expect(page.locator("#prepare")).toBeDisabled();
+  await emit({ type: "pose6d_continuous_status", state: "running", stage: "agitation_settling", cycle: 1,
+    agitation_count: 1, message: "柔振已结束，等待物料稳定 0.5 秒" });
+  await expect(page.locator("#continuous-status")).toContainText("等待物料稳定");
+  await page.locator("#continuous-toggle").click();
+  const stop = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
+  expect(stop).toMatchObject({ type: "pose6d_continuous_stop", run_id: "run-agitation" });
+  expect(await page.evaluate(() => (window as any).poseSocket.sent.some((m: any) => m.type === "flexible_feeder_trigger"))).toBe(false);
+});
+
 test("WAPR batch can be started from the page for a single segmented instance", async ({ page }) => {
   await page.goto("6d_pose.html");
   await page.locator("#capture").click();
@@ -210,7 +240,7 @@ test("selecting a WAPR batch row loads that instance into the 6D suction review"
   const segment = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
   await page.evaluate(({ request }) => (window as any).poseSocket.emit({
     type: "pose6d_instances", request_id: request.request_id, observation_id: "obs-batch", status: "ok",
-    timings: {}, detections: [0, 1, 2].map((index) => ({ instance_id: `obs-batch:${index}`, detection_id: String(index),
+    timings: {}, detections: [0, 1, 2, 3].map((index) => ({ instance_id: `obs-batch:${index}`, detection_id: String(index),
       class_name: "eu", confidence: .9, bbox: [0, 0, 1, 1], status: "ok", sam_score: .95,
       sam_predict_ms: 1, valid_depth_pixels: 4, mask_pixels: 4 })),
   }), { request: segment });
@@ -220,12 +250,16 @@ test("selecting a WAPR batch row loads that instance into the 6D suction review"
   expect(batch.type).toBe("pose6d_batch_infer");
   await page.evaluate(({ request, png }) => (window as any).poseSocket.emit({
     type: "pose6d_batch_result", request_id: request.request_id, observation_id: "obs-batch",
-    instance_count: 3, timings: { round_trip_ms: 20, registration_ms: 16 },
-    results: [0, 1, 2].map((index) => ({ instance_id: `obs-batch:${index}`, status: "ok", score: .4 + index * .1,
+    instance_count: 4, timings: { round_trip_ms: 20, registration_ms: 16 },
+    results: [0, 1, 2, 3].map((index) => ({ instance_id: `obs-batch:${index}`, status: "ok", score: .4 + index * .1,
       within_group: index === 0 ? 10.0 : 9.9, between_group: 15 + index,
-      suction_candidate_ready: index !== 1, suction_ready: index !== 1,
-      selection_status: index === 1 ? "deprecated" : "eligible",
-      suction_grasp_id: index !== 1 ? "top" : undefined,
+      suction_candidate_ready: index !== 1 && index !== 3, suction_ready: index !== 1 && index !== 3,
+      selection_status: index === 1 ? "deprecated" : index === 3 ? "no_candidate" : "eligible",
+      suction_grasp_id: index !== 1 && index !== 3 ? "top" : undefined,
+      suction_screening_rejections: index === 3 ? [
+        { grasp_id: "side", reason: "DOWN_ANGLE_EXCEEDED", down_angle_deg: 72.3, maximum_down_angle_deg: 60 },
+        { grasp_id: "top", reason: "SUCTION_PATH_COLLISION", suction_collision: { reason: "吸取路径上有物体", collision_pixels: 6 } },
+      ] : [],
       suction_collision_status: index === 2 ? "unknown" : "clear", suction_roll_degrees: 90,
       screening_status: index === 2 ? "insufficient_evidence" : "pass_screening",
       suction_block_reason: index === 2 ? "WAPR screening 未通过：insufficient_evidence" : undefined,
@@ -258,6 +292,10 @@ test("selecting a WAPR batch row loads that instance into the 6D suction review"
   await expect(screeningRow).toContainText("吸取可用");
   await expect(screeningRow).toContainText("通道未知（已标记）");
   await expect(screeningRow).toContainText("screening insufficient_evidence（仅诊断）");
+  const rejectedRow = page.locator('#batch-results button[data-instance-id="obs-batch:3"]');
+  await expect(rejectedRow).toContainText("吸取位 side：下压角筛选，72.3° 超过上限 60.0°");
+  await expect(rejectedRow).toContainText("吸取位 top：吸取通道碰撞筛选，吸取路径上有物体，碰撞像素 6");
+  await expect(rejectedRow).not.toContainText("无可用吸取候选");
   await expect(page.locator("#batch-overlay")).toHaveCount(0);
 
   await readyRow.click();

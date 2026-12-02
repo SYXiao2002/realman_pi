@@ -112,7 +112,9 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("loads configured URDF scene and sends MOVEJ, MOVEL, and MOVEP protocol", async ({ page }) => {
-  test.setTimeout(60_000);
+  // This scenario scrolls through the full console on mobile, including the
+  // hardware status cards above the motion editor.
+  test.setTimeout(120_000);
 
   await page.goto("/");
   await expect(page.locator(".fleet-chip")).toHaveCount(3);
@@ -307,7 +309,8 @@ test("loads configured URDF scene and sends MOVEJ, MOVEL, and MOVEP protocol", a
       type: "kinematics_result",
       operation: "get_current_pose",
       arm: "r",
-      request_id: JSON.parse((window as any).__webMessages[(window as any).__webMessages.length - 1]).request_id,
+      request_id: ((window as any).__webMessages as string[]).map(JSON.parse)
+        .findLast((item) => item.type === "get_current_pose").request_id,
       success: true,
       pose_position_m: [0.51, 0.52, 0.53],
       pose_quaternion_wxyz: [1, 0, 0, 0],
@@ -328,7 +331,7 @@ test("loads configured URDF scene and sends MOVEJ, MOVEL, and MOVEP protocol", a
   expect(kinematicsMessageCount).toBe(1);
   const solveRequestId = await page.evaluate(() => {
     const messages = (window as any).__webMessages as string[];
-    return JSON.parse(messages[messages.length - 1]).request_id;
+    return messages.map((value) => JSON.parse(value)).findLast((item) => item.type === "solve_ik").request_id;
   });
   await page.evaluate((requestId) => {
     (window as any).__webSocket.emit("message", { data: JSON.stringify({
