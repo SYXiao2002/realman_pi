@@ -94,6 +94,11 @@ rm65_camera_ros2_stop
 
 默认 ROS domain 由根目录 `.env` 的 `ROS_DOMAIN_ID` 和当前环境决定。生产宿主机、Docker 服务和远程查看器必须使用同一 ROS domain；修改后重启对应服务。
 
+图像传输默认加载 `config/dds/fastdds_udp.xml`，使用 UDPv4 并申请收发各 8 MiB 的 socket
+缓冲区。每台 ROS 主机先运行 `sudo bash scripts/configure_dds_buffers.sh apply`，再重新启动
+相机和接收进程；已有 socket 不会随内核上限调整而变大。部署、重建及实际大小验证见
+[系统 Bringup 的 DDS 配置](../development/system-bringup#udp-图像缓冲区)。
+
 ## 查看四路实拍画面
 
 生产机启动 `./rm65 up` 后，笔记本不需要连接 USB 相机，只需加入相同 ROS domain 并启动专用相机 RViz。该查看器只订阅图像，不启动相机或 RealMan 驱动：

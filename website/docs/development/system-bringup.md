@@ -292,10 +292,6 @@ ${EDITOR:-vi} .env
 source /path/to/realman_pi/functions.zsh
 ```
 
-`FASTDDS_BUILTIN_TRANSPORTS` 也必须由同一 `.env` 提供。生产默认值为 `UDPv4`：它禁止宿主
-Orbbec ROS2 二进制包和 Docker 镜像在 Fast DDS 共享内存 ABI 不一致时出现“发现到 topic、但收不到
-Image”的状态。修改该值后必须重启相关 Docker 服务和宿主相机 launch。
-
 Web 控制台不再读取 token；浏览器打开后即可通过 `realman_web_control` 提交动作。该服务
 必须只部署在受信任、隔离的机器人局域网，动作仍然经过 driver 的 ownership、坐标 gate、
 watchdog 和 lockout。
@@ -345,6 +341,35 @@ Wayland 没有导出 `XAUTHORITY`，函数会自动查找运行时目录下的
 discovery 配置。具体的 Zsh 函数参数、生命周期和故障判断见[远程 RViz：函数详解](../guide/remote-rviz#远程-rviz-函数详解)。
 
 所有服务使用 host network、`.env` 中的 `ROS_DOMAIN_ID` 和 `ROS_LOCALHOST_ONLY=0`。远程主机必须使用相同域；DDS 自动发现还要求网络允许组播和 UDP。跨网段部署需要额外的 DDS discovery 配置。
+
+### UDP 图像缓冲区
+
+`FASTDDS_BUILTIN_TRANSPORTS` 由同一 `.env` 提供，生产保持 `UDPv4`。
+宿主相机入口、`functions.zsh` 与 Compose 同时通过 Humble 支持的 `FASTRTPS_DEFAULT_PROFILES_FILE` 加载
+`config/dds/fastdds_udp.xml`。默认 participant 显式使用 UDPv4、关闭内置传输，以避免宿主
+Orbbec 包与 Docker 镜像的 Fast DDS 共享内存 ABI 不一致；具体传输和缓冲区以 XML 为准。
+它不覆盖 ROS topic/service 的 QoS，也不需要设置 `RMW_FASTRTPS_USE_QOS_FROM_XML`。
+
+每台发送或接收图像的主机先执行一次：
+
+```bash
+sudo bash scripts/configure_dds_buffers.sh apply
+bash scripts/configure_dds_buffers.sh check
+```
+
+脚本把 `config/sysctl/90-realman-dds.conf` 安装到 `/etc/sysctl.d/` 并立即应用收发上限。
+只提高 `rmem_max/wmem_max`，默认 socket 大小保持原值；DDS XML 才负责显式申请收发各
+8 MiB。使用 host network 的容器共享宿主内核上限，不应在 Compose 配置 `net.*` sysctls。
+宿主相机启动入口会先检查上限，不足时给出安装命令并退出；停止入口不受此检查影响。
+
+在持续吸取停止、机械臂空闲且录制结束后，执行 `./rm65 down` 再 `./rm65 up`，
+让宿主相机重新启动、Docker 服务按新 environment 重建。XML/内核限制修改都不会放大已经
+创建的 socket；`docker compose restart` 也不会更新容器 environment。单独运行的 RViz
+需要在其所属终端或 Compose 服务中退出并重新启动。该配置无需重建 Docker 镜像。
+
+验证 `ss -u -a -n -m -p` 中对应 DDS socket 的 `rb/tb`：Linux 会加倍记账，
+8 MiB 的请求通常显示 `16777216`。连续观察对应 socket 的 `d` 增量判断丢包是否改善，
+不要把整机累计 `RcvbufErrors` 当作单一节点的丢包数。
 
 ## 生产端代码部署
 

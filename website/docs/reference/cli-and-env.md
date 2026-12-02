@@ -62,6 +62,15 @@ ros2 launch grasp_bridge grasp_bridge.launch.py profile:=right_wrist
 
 统一 launch 的 `start_grasp_bridge:=true` 启动抓取规划节点，profile/backend 默认读取 `grasp_bridge.yaml`，也可用 `grasp_profile` 覆盖 profile。bridge 允许真实观测与 IK，但只返回计划；机器人执行由 BT 负责。实机运行命令见[腕相机抓取](../development/grasping)。
 
+## 按需启动供料器
+
+镜像构建完成后，执行 `docker compose up -d flexible_feeder` 单独启动串口节点。
+主控制台 `/` 提供固定时长的“触发供料”按钮；普通 `./rm65 up` 不启动供料器。
+修改 `config/ros/flexible_feeder.yaml` 后执行 `docker compose restart flexible_feeder`。
+停止使用 `docker compose stop flexible_feeder`；该服务独立于 `./rm65 down` 管理。
+USB 拔插后可能需要 `docker compose up -d --force-recreate flexible_feeder` 重建设备映射。
+详见[供料器契约与本地 ROS 命令](../development/realman-web-control#柔性供料器手动触发)。
+
 ## `.env`
 
 仓库根目录的 `.env` 被 Docker Compose 自动读取，`functions.zsh` 加载时也会读取其中的简单 `KEY=value`（终端里已设置的非空变量优先）。文件里每个变量都带候选值注释，**不要写入密钥**。修改后需要重建容器环境（`docker compose restart` 不会加载新的 `.env`）。
@@ -70,12 +79,14 @@ ros2 launch grasp_bridge grasp_bridge.launch.py profile:=right_wrist
 | --- | --- |
 | `ROS_DOMAIN_ID` | 同一系统的 driver、Web、相机和远程查看器必须一致；生产使用独立 domain（当前 `65`）。Compose 缺省为 `0` |
 | `ROS_LOCALHOST_ONLY` | 需要跨主机发现时为 `0`，并放行 DDS UDP |
-| `FASTDDS_BUILTIN_TRANSPORTS` | `UDPv4`：避免宿主与容器 Fast DDS 版本不同导致共享内存不兼容 |
+| `FASTDDS_BUILTIN_TRANSPORTS` | `.env` 保持 `UDPv4`；默认传输及缓冲区由下述 XML profile 显式指定 |
+| `FASTRTPS_DEFAULT_PROFILES_FILE` | Humble / Fast DDS 2.6 的 participant XML 入口。Compose 固定为 `/opt/rm65_ws/config/dds/fastdds_udp.xml`；`start_sensors.sh` 与 `functions.zsh` 自动使用宿主仓库绝对路径，不在 `.env` 写两端共用的绝对路径 |
 | `ROS_BASE_IMAGE`、`UBUNTU_APT_MIRROR`、`ROS2_APT_MIRROR`、`PYPI_INDEX_URL`、`NPM_REGISTRY` | 构建镜像源，默认国内镜像，可改回官方；需重建镜像 |
 | `REALMAN_START_ROBOTS` `START_DRIVER` `START_JOY_DRIVER` `START_CONTROLLER` `START_WEB_CONTROL` | `realman_bringup_custom` 透传给 `system.launch.py` 的开关 |
 | `REALMAN_USE_RVIZ` / `REALMAN_USE_GUI` | RViz 与关节状态 GUI |
 | `REALMAN_DRIVER_CONFIG_FILE` `COORDINATES_` `MOTION_` `WEB_CONTROL_` `CAMERA_CALIBRATION_` `…_CONFIG_FILE` | 覆盖对应 YAML 的**容器内路径**；`*mock.yaml` 会让 `./rm65` 自动关闭夹爪 |
 | `REALMAN_START_GRIPPER`、`REALMAN_GRIPPER_42D_DEVICE` | manager 开关；左右共享宿主设备（默认 `/dev/tty_gripper_42d`），容器内只映射一次；中臂无夹爪 |
+| `REALMAN_FLEXIBLE_FEEDER_DEVICE` | 独立 `flexible_feeder` Compose 服务的宿主设备，默认 `/dev/tty_flexible_feeder_01`；容器内固定映射为同名路径，脉冲时长只从 YAML 读取 |
 | `REALMAN_JOY_DEVICE`、`REALMAN_WAIT_FOR_JOY_DEVICE`、`REALMAN_JOY_POLL_INTERVAL` | Xbox 手柄设备与等待策略 |
 | `REALMAN_RECORDING_ROOT`、`REALMAN_START_RECORDING_WEB` | 录制 session 根目录（容器内默认 `/data/realman-recordings`，宿主挂载仓库 `recordings/`）与是否启动回放网页（默认 `true`） |
 | `PIP_INDEX_URL`、`PYTORCH_INDEX_URL`、`HTTP_PROXY`、`HTTPS_PROXY` | 构建镜像时 pip 阶段的包源（默认国内镜像，见[系统 Bringup：国内镜像](../development/system-bringup#国内镜像与官方源切换)）与代理；构建使用宿主网络（`network: host`），因为生产机的 systemd-resolved DNS 在桥接网络里不可达 |

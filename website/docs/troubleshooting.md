@@ -112,12 +112,36 @@ ros2 service call /l/coordinates/select_work realman_msgs/srv/SelectFrame "{name
 
 42D 的位置是合成端点，`speed/current/alarm=0`、`torque_reached=false` 为兼容占位，不能证明真实静止、无故障或是否夹到物体；`reset`、`calibrate`、`grasp_check` 不支持。网页“行程设置”通过 `limits` 实时同步，手工改 YAML 则需重启 manager 与 Web。详见[夹爪控制](./development/gripper-control)。
 
+### 6D 持续吸取偶发 task_control 超时
+
+`ACQUIRE timed out ... outcome is unknown` 表示租约请求已发出、等待预算内未收到回复，
+不能据此判断驱动是否已分配租约。后面的相同 `motion cancel reason` 是状态机保留的同一次失败原因。
+不要反复发送 ACQUIRE 或直接清除未知状态。
+
+先对照 `pose6d_motion_io` 的请求 `phase=send/reply/timeout/late_reply` 与右臂驱动
+`task_control operation=ACQUIRE phase=begin/end` 日志。驱动回调只更新内存中的所有权状态，
+不访问机械臂 SDK；回调很快而客户端超时，应继续查 ROS 通信和调度。
+检查 `ros2 node list --no-daemon` 是否存在重复的 `/r/realman_driver`，并检查进程所拥有 UDP socket
+在 `/proc/net/udp` 的 drops 增量；宿主 `/proc/net/snmp` 的 `RcvbufErrors` 只能说明整机丢包，不能独自归因到某个节点。
+
+旧版 6D 节点的图像流与控制回复共享 DDS participant，小接收缓冲区下可能互相影响。
+新版通过独立 `/pose6d_motion_io` Context 隔离，并修复 watchdog 跨周期检查旧令牌的竞态。
+更新需要重建镜像和重建 `pose6d_bridge`；新增 driver 诊断日志还需要更新驱动容器。
+服务超时仍按未知结果处理，独立客户端故障后一次 STATUS 很快不能证明原请求没有延迟。
+细节见[控制通信与 watchdog](./development/grasping#控制回复与图像流隔离)。
+
 ## 相机
 
 - 启动失败或没有图像：先检查宿主机 `ros2 pkg prefix orbbec_camera`、四台设备串号与 `config/ros/cameras_ros2.yaml`，再查看 `./rm65 logs`。四路 color 及配置开启的右腕、后全局两路 depth 都必须收到首帧；任一路失败会中止 Docker 启动并清理相机。若相机已就绪但 Compose 启动失败，相机流会保留，便于检查画面及 Docker 错误。修复后可再次执行 `./rm65 up`；要释放相机则执行 `./rm65 down`，它会等待受管 launch 逐个退出。
 - `down` 后再次 `up` 无图：先等待 `./rm65 down` 完成；也可用 `bash start_sensors.sh stop` 单独清理相机。停止入口会在监督进程已退出时，继续按当前配置的 launch 文件、相机名和串号清理残留 launch/组件进程；清理失败会返回失败并保留状态，查看日志后重试。`./rm65 up` 的监督进程独立于调用终端运行，重复 `up` 会等待或复用已有进程。
 - 有 publisher 但无帧：用 `ros2 topic hz /camera_global/color/image_raw`、`ros2 topic hz /camera_right/depth/image_raw` 和 `ros2 topic hz /camera_global/depth/image_raw` 等逐路检查。核对 USB 连接与带宽、安装版本支持的 launch 参数和日志中的设备/profile 错误；不应有其它 SDK/RTSP 进程占用设备。参数修改后先 `bash start_sensors.sh stop` 再 `./rm65 up`，重复 `up` 不会热更新。
 - 容器能发现 topic 却收不到图：保持 `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`，不要改回 `DEFAULT`。
+- 图像掉帧且 DDS UDP socket 的 drops 持续增长：运行 `bash scripts/configure_dds_buffers.sh check`。
+  不足时用 `sudo bash scripts/configure_dds_buffers.sh apply` 调整内核上限，再让宿主相机及
+  接收容器重新创建 socket。入口自动加载 `config/dds/fastdds_udp.xml`，申请收发各 8 MiB；
+  `ss -u -a -n -m -p` 对应接收 socket 的 `rb` 通常显示 `16777216`。仅修改内核上限或
+  `compose restart` 都不足以加载新的容器 environment。按节点观察 drops 增量，详见
+  [DDS 部署和验证](./development/system-bringup#udp-图像缓冲区)。
 - Web 标定页每次只选择右臂或左臂；当前流程已移除中腕相机要求。另一臂缺失不会阻止当前采集，历史三臂会话仅保留归档，见[手眼标定](./development/camera-calibration)。
 - Web 标定页看不到相机状态：`ros2 topic info /camera_calibration/camera_health -v` 必须有 `camera_calibration` 一个发布者和 `realman_web_control` 一个订阅者。
 - 旧 RTSP 推流与 ROS 2 节点互斥，不要同时占用 USB 设备。详见[相机](./guide/cameras)。

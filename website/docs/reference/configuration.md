@@ -22,6 +22,7 @@ description: 仓库根目录 config/ 下每个配置文件的职责、消费者�
 | `pika_config.yaml` | Pika 入场姿态 `pika_default_pose`、`pika_velocity`、`pika_mixed` | `pika_control_router`、`control_router.launch.py` | [Pika 遥操作](../development/pika-teleop) |
 | `behavior_tree.yaml` | 持久输入路由器参数（tick 频率、切换超时、安全回退模式） | `realman_bt_executor` | [行为树控制权](../development/behavior-tree-control) |
 | `gripper.yaml` | 左右两个 42D 共用串口、地址、二值阈值/回差与兼容坐标；中臂无夹爪 | `gripper_manager`、Web | [夹爪控制](../development/gripper-control) |
+| `flexible_feeder.yaml` | 供料器串口、波特率、固定脉冲时长（毫秒）、写超时和重连间隔；修改后重启独立节点，Web 无法覆盖时长 | `flexible_feeder` | [供料器手动触发](../development/realman-web-control#柔性供料器手动触发) |
 | `realman_web_control.yaml` | Web 服务监听地址/端口、允许来源、客户端数、模式发现与 override 超时 | `realman_web_control` | [Web 控制](../development/realman-web-control) |
 | `three_robots.yaml` | 通用三臂在 `world` 中的布局与型号（由用户选择左右已求解会话后更新右臂位姿）；保留中臂模型参考，不决定实际启用的驱动 | 描述包、RViz、网站 3D 预览、标定布局写回 | [三臂可视化](../development/three-arm-visualization) |
 | `end_effectors.yaml` | 左右末端显示模型（AG2F90-C 占位）与安装位姿，中臂无挂载；被文档站三维场景和 `:8765` Web 控制页读取（后者随夹爪位置反馈实时开合），RViz/驱动 TF 尚未包含 | `website/scripts/sync-three-robots.mjs`、`model_manifest.py` | [夹爪控制](../development/gripper-control#ag2f90-c-夹爪模型) |
@@ -39,6 +40,11 @@ description: 仓库根目录 config/ 下每个配置文件的职责、消费者�
 
 6D Pose 的冻结 observation 不按年龄自动过期，`motion.observation_validity_sec` 已移除；相机/关节新鲜度、页面心跳与租约超时继续使用各自参数。关节停稳区间由 `grasp_bridge.yaml` 的 `settle_sec` 决定，`maximum_joint_state_age_sec` 仅约束最新反馈及相邻反馈间隔。
 
+`pose6d_bridge.yaml` 的 `continuous_suction.agitation` 控制有物料但无合适位姿时的自动柔振开关、
+振后稳定等待（秒）、连续次数上限与服务超时（秒）。首次判定就振一次，每次振后重新采集，
+实际高电平时长仍唯一来自 `flexible_feeder.yaml:pulse_ms`，不在这里重复配置。
+详见[持续吸取与柔振](../development/grasping#持续吸取与柔振打散)。
+
 `pika_config.yaml` 和 `keyboard_control.yaml` 不能越过 `realman_motion.yaml` 的限值：router 在启动时校验，超限直接拒绝启动，而不是在第一次运动时才失败。
 
 ## 行为树 `config/behavior-trees/` 与 `config/behavior-tree/`
@@ -53,6 +59,15 @@ description: 仓库根目录 config/ 下每个配置文件的职责、消费者�
 | `config/behavior-tree/frontend.ts` | 行为树只读监视器前端的共享设置 |
 
 按 XML 文件名启动：`./rm65 bt <name>`（扩展名可省略）。
+
+## DDS 与内核 `config/dds/`、`config/sysctl/`
+
+| 文件 | 说明 |
+| --- | --- |
+| `dds/fastdds_udp.xml` | Fast DDS 2.6 默认 participant：显式 UDPv4、禁用内置传输、收发 socket 各申请 8 MiB；宿主相机及 Compose 服务自动加载；不覆盖 endpoint QoS |
+| `sysctl/90-realman-dds.conf` | 每台 ROS 主机的 `rmem_max/wmem_max` 上限；`sudo bash scripts/configure_dds_buffers.sh apply` 安装并应用，`check` 只读检查。已有 socket 不变，需重新启动宿主相机及重建容器；Linux `ss` 通常显示两倍记账值 |
+
+部署步骤见[UDP 图像缓冲区](../development/system-bringup#udp-图像缓冲区)。
 
 ## Docker 与 Python `config/docker/`、`config/python/`
 

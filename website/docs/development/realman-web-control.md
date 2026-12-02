@@ -113,6 +113,89 @@ docker compose run --rm realman_bringup_remote
 只部署在受信任、隔离的机器人局域网；它仍然经过既有 driver 的 ownership、坐标 gate、
 watchdog 和 lockout，不会直接调用 SDK。
 
+## 柔性供料器手动触发
+
+主控制台 `/` 的“柔性供料器”卡片提供“触发供料”按钮、串口连接状态、只读脉冲时长和发送结果。
+设备独立于当前选中的机械臂。Web 不提供时长输入框；`6d_pose.html` 的持续吸取由后端在有物料但没有合适位姿时自动调用同一服务，见[持续吸取与柔振](./grasping#持续吸取与柔振打散)。
+
+数据流为浏览器 → 同源 WebSocket → `realman_web_control` → `/flexible_feeder/trigger` →
+`flexible_feeder` 节点 → USB 串口 → ESP32-S3 `pose_relay` 固件的 GPIO13。
+节点拥有唯一串口连接，按固件协议发送带 CRC16 的 `GPIO_PULSE`（`0x15`），由固件计时并自动拉低。
+串口收到的 IMU/摇杆流会持续读出并丢弃，不作为触发确认。
+
+权威配置是 `config/ros/flexible_feeder.yaml`，参数在节点启动时读取，运行时只读：
+
+| 参数 | 含义 |
+| --- | --- |
+| `serial_port` | 串口绝对路径；Compose 中指容器内的设备路径 |
+| `baudrate` | 串口波特率，8N1，无流控 |
+| `pulse_ms` | 每次触发的高电平时长，整数毫秒，范围 `1..4294967295` |
+| `write_timeout_sec` | 串口写超时，正有限秒数 |
+| `reconnect_interval_sec` | 断线后的重连间隔，正有限秒数 |
+
+当前配置的行为等价于 `pose_relay/tools/read_serial.py ... --pulse-ms 20`。
+原工具的 `--seconds 1` 仅是诊断监听窗口，不属于供料动作，也不作为动作等待或物料稳定时间。
+修改 YAML 后重启节点即可生效。节点启动、状态查询和串口重连都不会发送触发命令。
+
+两个 ROS 服务均为无参数的 `std_srvs/srv/Trigger`：
+
+| 服务 | 行为 |
+| --- | --- |
+| `/flexible_feeder/trigger` | 使用 YAML 时长发送一次；`success` 仅表示整帧写入串口成功 |
+| `/flexible_feeder/status` | 只读状态；服务 `success=true` 表示查询成功，设备可用性看 `message` JSON 中的 `available` |
+
+响应 `message` 为 JSON，包含 `available`、`pulse_ms`、`busy`、`sent_count` 和可读 `message`。
+`available` 表示串口已打开；`busy` 是主机根据最近发送时刻估算的脉冲计时状态。
+当前固件没有逐命令确认帧或 GPIO 电平回读，因此“已发送”不等于物理供料完成。
+估算的脉冲期间再次触发会被拒绝；失败、部分写入、Web 断线或服务超时均不会自动重发。
+发生写入异常或服务响应超时，执行结果可能未知，应先确认设备状态。
+
+首次部署需构建包含新包和静态页面的镜像。现有生产运行时的替换流程见[生产运维手册](./production-operations)。
+供料器是独立、按需启动的 Compose 服务，普通 `./rm65 up` 不启动它；未接设备不影响原有服务：
+
+```bash
+# 仓库根目录；完成镜像构建和 Web 服务更新后，启动独立供料器。
+docker compose up -d flexible_feeder
+docker compose logs --tail=50 flexible_feeder
+docker compose restart flexible_feeder  # YAML 修改后
+docker compose stop flexible_feeder
+```
+
+默认宿主 `/dev/tty_flexible_feeder_01` 映射为同名容器设备。
+宿主设备名不同时，设置 `REALMAN_FLEXIBLE_FEEDER_DEVICE`；容器路径仍由 YAML 的 `serial_port` 指定。
+Docker 显式设备映射在 USB 拔插后可能失效，需要 `docker compose up -d --force-recreate flexible_feeder`。
+串口独占期间应关闭 `pose_relay` 的 CLI/测试网页，避免同时访问。
+
+也可在本地 Humble 环境单独构建、启动和查询：
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --symlink-install --packages-select flexible_feeder
+source install/setup.bash
+ros2 launch flexible_feeder flexible_feeder.launch.py
+# 另一个已 source 的终端：只读查询，或显式触发一次。
+ros2 service call /flexible_feeder/status std_srvs/srv/Trigger '{}'
+ros2 service call /flexible_feeder/trigger std_srvs/srv/Trigger '{}'
+```
+
+WebSocket 请求仅接受 `type` 和 `request_id`：
+`flexible_feeder_status` / `flexible_feeder_trigger`；额外的时长、设备或机械臂字段被拒绝。
+返回 `flexible_feeder_state`，带原 `request_id`、`operation`、服务 `success` 和上述状态字段。
+服务响应预算为 3 秒；超时移除在途请求，迟到响应不覆盖后续操作。
+只读 Web 允许查询状态，服务端拒绝触发。按钮在断线、设备离线、请求在途或脉冲计时期间禁用。
+
+验证采用虚拟串口和独立 ROS domain，不触发实际供料器：协议测试对比 `pose_relay` 的已知命令帧，
+ROS 集成测试核对空服务请求与 YAML 时长，浏览器测试覆盖固定时长显示、重复点击、只读和断线处理。
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ROS_DOMAIN_ID=173 PYTHONPATH="src/driver/flexible_feeder:$PYTHONPATH" \
+  python3 -m pytest -q src/driver/flexible_feeder/test
+cd website
+npm run test:web-control -- flexible-feeder.spec.ts
+```
+
 ## 全局输入模式路由
 
 输入路由器是可选的独立进程：`./rm65 up` 启动长期 driver 与本服务，但**不会**启动它。要启用

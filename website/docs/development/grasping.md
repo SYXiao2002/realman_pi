@@ -22,6 +22,8 @@ WAPR 持续吸取使用独立的 ROS-free `pose6d.suction_screening` 筛选层�
 
 通过这些门槛后，每个接触标注生成绕吸盘接触系局部 Z（吸盘法线）的 0°、45°……315° 八个姿态。每个 roll 的接触 TCP 和准备位 TCP 都必须有 SDK 可达解。bridge 通过 `/<arm>/get_joint_limits` 只读服务获取控制器配置的六轴软限位，将其设置到离线算法 SDK，并在接受分支前再与读回的限位范围核对；无法取得限位时，该批结果不具备持续吸取资格。SDK 的 `rm_algo_ikine_select_ik_solve` 使用 `suction_selection.joint_travel_weights`（默认六轴均为 1）挑选准备位解，再按当前冻结关节到准备位解的加权绝对行程选 roll。接触位的 IK 也使用同一限位和权重，但只作为可达性门槛。最终选中的 roll 和碰撞状态会随 WAPR 批量结果缓存，点选时复用，不重新做筛选。
 
+WAPR 批量结果卡片逐个列出被淘汰的吸取标注及环节，例如可靠性阈值、下压角、准备位工作区、吸取通道碰撞和接触位/准备位 IK。IK 服务不可用会标为“检查未完成”，不会伪装成姿态已判定不合格；八个 roll 均未通过时显示每个环节失败的角度。持续吸取未选中目标或因检查不可用暂停时，状态消息也会直接列出对应实例、吸取位和原因。
+
 bridge 启动时通过官方 Python SDK 初始化 RM65 标准型的离线算法参数，设置零安装角和 identity BASE/work/tool 坐标系；不创建机械臂句柄。输入位姿平移单位为米、欧拉角为弧度；捕获时冻结的六轴关节角作为 `q_in` 参考，单位转成度。每个吸取候选分别检查 `pregrasp` TCP 和最终吸取 TCP，SDK 每次返回至多 8 个分支；bridge 会逐一调用官方关节位置限位检查，只把限位内分支计入 `valid_solution_count`。全解接口返回分支数本身不代表有可执行分支；若所有分支都超软限位，页面会标明原因，准备位或自动吸取动作会在发运动前立即拒绝。
 
 结果的每个 `grasps[]` 携带 `pregrasp_ik` 和最终吸取位 `analytic_ik` 两份状态，字段均为 `{checked, reachable, valid_solution_count, reason}`。两处都有至少一个限位内分支时页面显示“有解”；限位外分支不再误报为可达。此离线检查仍不验证 MOVEJ_P 的完整轨迹、障碍物或关节连续性。吸取位/准备位的 `tcp_targets` 同时包含后端算好的 frame、XYZ 毫米值和 RPY 度值，前端仅格式化展示，选择吸取方式不会发起 IK 请求或运动。
@@ -39,6 +41,92 @@ bridge 启动时通过官方 Python SDK 初始化 RM65 标准型的离线算法�
 `pose6d_frames` 每 0.2 秒广播当前控制器工具的 BASE 位姿 `T_base_tcp` 和当前相机位姿 `T_base_camera_live`，从新鲜法兰 TF、已匹配的活动工具及手眼标定计算。页面以采集时 `T_base_camera` 的逆矩阵把实时坐标轴放入冻结场景，机械臂移动时点云/物体保持固定，当前 TCP 和相机坐标轴更新。反馈丢失、TF 过旧或工具不匹配时隐藏实时轴并显示原因；页面超过 1.5 秒未收到遥测也隐藏实时轴。“显示全部”重新取景以包含可见工作区、相机原点、物体、所选吸取方式的准备位和当前 TCP。
 
 “配置工作区”与切向参考、相机、当前 TCP、准备位使用同一排 checkbox，可随时显示或隐藏。线框盒直接来自运行中 bridge 的 `motion.workspace_m`（`config/ros/pose6d_bridge.yaml` 及本地覆盖），以 `base_frame` 为坐标系、单位米；页面标明 BASE frame 及 XYZ 毫米范围。采集、推理和遥测事件均携带这两个字段。盒体用采集时 `T_base_camera` 的逆矩阵放入冻结场景，跟随实时相机移动不会改变其位置；缺少采集手眼变换或有效范围时不绘制，实时工具遥测暂时丢失不影响已有工作区显示。该范围约束运动中的 TCP 和吸盘扫掠体；显示开关只控制绘图。
+
+### 控制回复与图像流隔离
+
+`pose6d_bridge` 接收 RGB-D、处理页面命令及发布显示事件；同一进程内另有
+`pose6d_motion_io` 节点，使用独立的 `rclpy.Context`、DDS participant 和三个执行线程，
+拥有 `MotionRosPort` 的机械臂服务/Action 客户端及关节、坐标、真空订阅，供料器客户端也使用此节点。
+两个节点共用进程和 ROS domain，但不共用 DDS 的 UDP 接收队列。
+仅创建第二个 Node 或 callback group 仍会共享 Context 的 participant，不能隔离接收缓冲区。
+
+生产使用 `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`；当宿主 UDP 接收缓冲区较小，
+RGB-D 分片突发可能溢出队列并拖延同一 participant 的可靠服务回复。
+这类问题会表现为小型 `task_control(ACQUIRE)` 偶发超时，而故障后独立客户端的 STATUS 又很快。
+独立控制 Context 让控制回复不经过图像接收队列；它不改变服务的既有超时、租约校验或未知结果处理。
+RGB-D 接收本身仍受主机带宽和缓冲区限制，不能由控制隔离推导出图像零丢包。
+
+租约 watchdog 不检查尚在 ACQUIRE 阶段、没有 token 的 session，也不检查正在关闭的 session。
+跨越会话关闭或替换才返回的旧校验/续租结果，只能影响原来的 session/token，不覆盖新周期状态。
+watchdog 到期续租先于可能耗时的只读 STATUS，减少查询延迟消耗剩余 TTL。
+
+`pose6d_motion_io` 的官方 ROS 日志记录任务写请求的 `phase=send/reply/timeout/late_reply`，
+包含 endpoint、操作名和耗时，不记录 token。driver 对 ACQUIRE 记录 `phase=begin/end`，
+对 RELEASE、失败及慢操作记录结束状态和回调耗时。
+对照两端时间可区分请求到达/调度延迟、服务执行耗时和客户端回复延迟。
+超时仍不自动重新申请；原请求可能已获得租约，迟到回复按已有清理流程处理。
+
+### 持续吸取与柔振打散
+
+`6d_pose.html` 的“开始持续吸取”发送一次 `pose6d_continuous_start`，后续循环由
+`pose6d_bridge.node.PoseBridge.run_continuous()` 执行。每轮等待机械臂停稳后采集新 RGB-D，
+YOLO/SAM2 获取有效实例，WAPR 批量估计并筛选位姿，再从非冷却的可吸实例中随机选一个。
+成功吸取后回初始姿态、放置、关吸盘并返回；明确未吸住则关吸盘、返回并按 BASE 位置短暂冷却该目标。
+真空未知、运动故障或检查不可用会暂停，不按“未吸住”继续。
+
+`continuous_suction.agitation.enabled=true` 时，**一轮判定有有效物料但没有合适位姿，就触发一次柔振**。
+无需第二轮确认，也不根据累计 `empty_count` 触发。具体分支为：
+
+| 结果 | 下一步 |
+| --- | --- |
+| 没有成功分割且有效深度至少 4 像素的实例 | `no_target`，等待重新拍照，不振动；这不等于确认料盘为空 |
+| 有可吸实例，但全部处于失败位置冷却期 | `no_candidate / cooldown`，等待重新拍照，不振动 |
+| 实例位姿低于可靠性阈值，或全部接触方案因向下偏角、准备位越界、明确通道碰撞、已确认 IK 无解被淘汰 | 检查机械臂/供料器后触发一次柔振 |
+| WAPR 实例结果失败或不完整 | `vision_retry`，按视觉重试上限处理，不振动 |
+| 控制器软限位、吸盘配置或 IK 检查不可用 | 故障暂停；未知 IK 保留为 `SUCTION_CHECK_UNAVAILABLE`，不会归类为已确认无解 |
+
+柔振前必须没有活动吸取会话。bridge 获取当前机械臂的独立任务租约，验证工具/坐标、新鲜停稳关节、
+与 `motion.home_joint_degrees` 的误差在 `motion.joint_tolerance_deg` 内，以及工具端电源为 0 V。
+未配置 YAML 初始关节时读取控制器初始姿态；不符合条件会暂停，不自动移动机械臂。
+租约覆盖脉冲计时和稳定等待，期间由既有驱动拒绝其他普通机械臂/夹爪写入。
+
+随后 bridge 直接调用 `/flexible_feeder/status` 和无参数的 `/flexible_feeder/trigger`。
+实际振动时长仅取自供料器响应的 `pulse_ms`，其来源为 `config/ros/flexible_feeder.yaml`；
+持续吸取和 Web 请求都不能覆盖时长。收到成功响应后，先等待完整脉冲时长，再等待物料稳定，
+清掉旧 observation、位姿及位置冷却记录，下一轮重新拍照、分割和估计。
+`capture()` 要求彩色和深度帧的时间戳均不早于本次采集调用，不会取振前的缓存帧。
+
+策略配置在 `config/ros/pose6d_bridge.yaml` 的 `continuous_suction.agitation`：
+
+| 字段 | 含义 |
+| --- | --- |
+| `enabled` | 是否启用上述自动柔振；省略整个配置时默认关闭 |
+| `settle_sec` | 脉冲结束后的非负稳定等待秒数，当前 YAML 为 0.5 |
+| `maximum_consecutive` | 连续柔振次数上限，正整数，当前 YAML 为 3；每次都重新拍照判定，最后一次后仍无合适位姿才暂停 |
+| `service_timeout_sec` | 每次供料器状态/触发服务的总发现和响应预算，正有限秒数 |
+
+出现非冷却的可吸候选时，连续柔振计数清零；空场景、视觉重试和冷却等待不会清零。
+页面沿用“空周期”统计无目标/无候选，另外显示累计“柔振”次数，以及 `agitation_check`、
+`agitating`、`agitation_settling` 三个阶段。进入触发阶段即清空旧图像和位姿显示，避免振后继续显示旧计划。
+
+停止请求在发送前阻止触发；已经发出的脉冲不能由现有 Trigger 接口撤回，完成该脉冲计时后停止循环。
+稳定等待可中断，停止后不再拍照或开启下轮。服务失联、拒绝或触发超时会暂停，不自动重发。
+当前固件没有逐命令 ACK，响应成功仍仅表示写入串口成功，计时是主机估算。
+主控制台手动触发是独立入口，自动任务期间不要另行手动振动，否则已有采集场景会发生变化。
+
+部署需重建 ROS 镜像与静态页面，并更新 `pose6d_bridge`、`realman_web_control`，
+单独启动 `docker compose up -d flexible_feeder`；普通 `./rm65 up` 不创建供料器服务。
+详见[供料器配置与启动](./realman-web-control#柔性供料器手动触发)。
+回归采用假 ROS 服务、虚拟时钟和浏览器假消息，不向实际柔振器或机器人发送动作：
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ROS_DOMAIN_ID=176 PYTHONPATH="src/pose6d:src/grasp:$PYTHONPATH" \
+  python3 -m pytest -q src/pose6d/tests
+cd website
+npm run test:web-control -- pose6d.spec.ts
+```
 
 ### 吸盘运动接线与当前门禁
 

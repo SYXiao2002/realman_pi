@@ -74,6 +74,21 @@ description: realman_pi 所有对外 ROS 2 节点、Action、Service 和 Topic �
 | `/<name>/limits` | `gripper_ros2_msgs/GripperLimits`（发布） | 当前生效的开/闭位与 `min/max`；reliable + transient-local；Web 与策略桥订阅它 |
 | `/<name>/position` `speed` `current` `torque_reached` `alarm` `connected` | `Float64` / `Int32` / `Int32` / `Bool` / `Int32` / `Bool` | 每设备反馈；42D position 为状态合成端点，speed/current/alarm 为 0、torque_reached 为 false 占位；connected 表示该地址状态读取成功 |
 
+## 柔性供料器 `/flexible_feeder`
+
+拥有者：`src/driver/flexible_feeder`。独立串口设备，不属于机械臂 namespace。
+契约：[供料器手动触发](../development/realman-web-control#柔性供料器手动触发)。
+
+| 名称 | 类型 | 说明 |
+| --- | --- | --- |
+| `/flexible_feeder/trigger` | `std_srvs/Trigger` | 无参数；按 YAML 固定时长发送 GPIO13 脉冲，成功仅表示命令整帧写入串口 |
+| `/flexible_feeder/status` | `std_srvs/Trigger` | 只读 JSON 状态：串口可用性、配置时长、估算 busy、发送计数；不确认物理动作 |
+
+`pose6d_bridge` 的持续吸取也调用这两个服务；有物料但无合适位姿时一次判定触发一次，
+响应中的 `pulse_ms` 用于等待计时。`pose6d_continuous_status` 事件增加 `agitation_count`、
+`consecutive_agitations`、`agitation_pulse_ms` 和 `candidate_reason`，并提供 `agitation_check`、
+`agitating`、`agitation_settling` 阶段。见[持续吸取与柔振](../development/grasping#持续吸取与柔振打散)。
+
 ## Web 控制 `realman_web_control`
 
 HTTP / WebSocket `:8765`，浏览器不直接访问 ROS。它调用上面的 Action / Service、订阅 `joint_states`、`coordinates/state`、夹爪状态、`camera_health` 和 `input_mode_state`，并发布键盘 ingress。契约：[WebSocket 浏览器控制与 URDF 影子](../development/realman-web-control)。
@@ -137,6 +152,10 @@ HTTP / WebSocket `:8765`，浏览器不直接访问 ROS。它调用上面的 Act
 
 页面为 `/6d_pose.html`；`./rm65 up` 默认启动 bridge，也可通过主 Compose 的 `pose6d` profile 独立管理。ROS 命令/事件通过 Web control 转发，基础配置和运动状态见[单帧 6D Pose 与吸盘](../development/grasping#单帧-6d-位姿开发状态)。
 
+同进程的 `/pose6d_motion_io` 节点在独立 Context/DDS participant 中拥有机械臂服务/Action 客户端、
+供料器客户端和坐标/关节/真空订阅，隔离 RGB-D UDP 接收队列；对外服务/Action 名称不变。
+见[控制回复与图像流隔离](../development/grasping#控制回复与图像流隔离)。
+
 | 名称 | 类型 | 说明 |
 | --- | --- | --- |
 | `/pose6d_bridge/command` | `std_msgs/String`（JSON） | 页面请求采集、推理、准备位、有符号步进、停止、会话关闭与心跳；运动命令只接受观测/会话 ID、吸取方式和 step mm，不接受任意目标 pose。Web control 每秒及转发请求前发送内部 `clients` 在线连接快照（`client_ids`），供 bridge 清理断线归属；该命令不能通过浏览器协议提交 |
@@ -153,6 +172,8 @@ HTTP / WebSocket `:8765`，浏览器不直接访问 ROS。它调用上面的 Act
 `grasps[]` 含 `pregrasp_ik` 与最终吸取位 `analytic_ik` 两个只读状态；页面按两处的限位内可达性标记候选。`grasps[].tcp_targets` 由 bridge 提供 `{frame, suction: {xyz_mm, rpy_deg}, prepare: {xyz_mm, rpy_deg}}`，用于 TCP 数值展示；缺少目标时对应项为 `null`。有采集手眼变换时使用 BASE，否则使用相机系。两处解析 IK 均由 `pose6d_bridge` 进程直接调用官方 SDK 的 `rm_algo_inverse_kinematics_all`，传 `NULL` 句柄，不连接控制器；bridge 再逐分支执行 `rm_algo_ikine_check_joint_position_limit`，`valid_solution_count` 只计入限位内解。此检查不产生 ROS 服务，也不执行运动或路径检查。
 
 `pose6d_batch_result.results[]` 为每个成功 WAPR 实例返回组级 `score`（`score_6d`）、所选候选的 `within_group`/`between_group`、`score_preview_available`、`pose_reliable`、`reliability_threshold` 和 `suction_ready`。阈值来自 `pose6d_bridge.yaml:wapr_reliability.minimum_within_group`（默认 10.0）；`within_group` 低于阈值时 `pose_reliable=false`，页面把实例和所选吸取方式标灰，且 `suction_ready=false`。归档可用时，页面显示最高分候选 `vis_score`；历史详情页可查看最高分候选和前十候选。达到阈值后，仅当至少一种吸取方式的准备位和吸取位均有软限位内 IK 解、准备位 workspace 通过且吸取路径状态为 `clear` 时 `suction_ready=true`，页面将对应 `#XX` 标绿。
+
+每个实例还返回 `selection_status`、`suction_block_reason` 和 `suction_screening_rejections[]`。后者按吸盘标注给出 `grasp_id`、筛选 `reason` 和诊断详情；`NO_ROLL_WITH_CONTACT_AND_PREPARE_IK` 与 `SUCTION_CHECK_UNAVAILABLE` 还携带 `roll_rejections` / `check_failures`，区分工作区、接触位 IK、准备位 IK 的失败角度和未完成检查。`/6d_pose.html` 在 WAPR 结果卡片中展示对应中文环节与原因。
 
 `grasps[].suction_collision` 在解析 IK 确认可达后由 bridge 本地计算，不增加 ROS 服务。字段包括 `status`（`collision/clear/unknown/skipped`）、`reason`、`elapsed_ms`；有效检测还提供相对接触点的 `start_distance_m/end_distance_m`（当前 0.01/0.04）、实际圆柱 `length_m/diameter_m`（当前 0.03/0.01）、`collision_pixels`、`largest_cluster_pixels`、`roi_pixels` 和可见证据比例 `observed_fraction`。`collision` 在页面标记“吸取路径上有物体”；碰撞与未知状态都只展示，候选保留原 workspace 与人工复核规则，运动入口不增加拦截。包络覆盖相机系标注接触点外沿法向的 10–40 mm，两端包含，直径复用当前吸盘工具配置。检测不读取 Mask，目标自身也参与；不再提供旧的目标/环境分类计数。缺少深度、遮挡或走廊不在视野内时不能解释为无障碍。
 

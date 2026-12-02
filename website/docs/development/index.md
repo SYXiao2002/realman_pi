@@ -27,6 +27,7 @@ description: realman_pi 开发者入口：按任务找到对应页面，了解�
 | 写新的行为树节点或任务树 | [行为树节点参考](./behavior-tree-nodes)（执行模型、节点语义、可交互的树与逐拍模拟），[行为树机械臂移动 Demo](./behavior-tree-motion) | `config/behavior-trees/`、`src/behavior/realman_bt/` |
 | 改浏览器控制台、URDF 影子、WebSocket 协议和 grasp 离线评估 | [WebSocket 浏览器控制](./realman-web-control) | `config/ros/realman_web_control.yaml`、`config/ros/grasp_bridge.yaml` |
 | 改夹爪、串口、流式控制 | [夹爪控制](./gripper-control) | `config/ros/gripper.yaml` |
+| 改柔性供料器串口或 Web 手动触发 | [供料器手动触发](./realman-web-control#柔性供料器手动触发) | `config/ros/flexible_feeder.yaml` |
 | 录制示教数据、导出 LeRobot、在网页回放与整理 episode | [独立数据录制平台](./recording-platform) | `config/ros/recording.yaml`、`config/python/recording-requirements.txt` |
 | 接入 VLA 策略服务 | [VLA 策略桥接节点](./policy-bridge) | `config/ros/policy_bridge.yaml` |
 | 接入独立算法、腕部观测与单臂抓取 | [独立抓取算法与规划桥](./grasping) | `config/grasp/`、`config/ros/grasp_profiles.yaml` |

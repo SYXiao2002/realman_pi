@@ -458,6 +458,12 @@ mock 普通运动会依次报告 active、inactive 和成功完成事件，因�
 
 状态轮询错误只在错误码变化时打印，避免每个定时周期刷屏。连接失败日志保留 API2 状态和 SDK 异常详情，但不记录密码或凭据。
 
+`task_control` 的 ACQUIRE 在回调进入时记录 `phase=begin`，在返回前记录 `phase=end`；
+RELEASE、失败操作或耗时达到 100 ms 的操作也记录结束日志，包含操作名、成功/租约/占用状态和
+`elapsed_ms`。日志不包含任务 token。6D 客户端在独立 `pose6d_motion_io` 节点记录发送、回复、
+超时和迟到回复阶段，用于区分 DDS/执行器延迟与驱动回调执行耗时。
+见[6D 控制通信隔离](./grasping#控制回复与图像流隔离)。
+
 收到 launch 的 `SIGINT` 或 ROS context 外部关闭时，节点先释放 SDK 连接，再销毁 ROS
 资源；重复关闭不会再次调用无效 context。正常 Ctrl-C 的三个驱动进程都应显示
 `process has finished cleanly`，不应出现 Python traceback。
