@@ -312,7 +312,7 @@ function applyContinuousStatus(message: Message) {
   continuousStarting = false;
   continuousActive = ["starting", "running", "stopping"].includes(continuousState);
   const stages: Record<string, string> = { capture: "采集", segment: "YOLO / SAM2", wapr_batch: "WAPR batch",
-    no_target: "等待目标", no_candidate: "等待可用位姿", vision_retry: "视觉重试", select_target: "随机选目标",
+    no_target: "等待目标", no_candidate: "等待可用位姿", vision_retry: "视觉重试", select_target: "优先高处目标",
     agitation_check: "柔振条件检查", agitating: "柔振打散", agitation_settling: "等待物料稳定",
     prepare: "移动准备位", suction: "接近与吸取", close_cycle: "关闭运动会话", cycle_complete: "周期完成",
     stopped: "已停止", fault: "故障暂停" };
