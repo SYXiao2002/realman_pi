@@ -75,6 +75,13 @@ test("continuous suction uses the selected WAPR OBJ and streams fresh frames", a
   }), { request: start, runId: "continuous-1" });
   await expect(page.locator("#continuous-toggle")).toHaveText("停止持续吸取");
   await expect(page.locator("#continuous-status")).toContainText("第 1 轮");
+  await page.evaluate(({ request, runId }) => (window as any).poseSocket.emit({
+    type: "pose6d_continuous_status", request_id: request.request_id, run_id: runId,
+    state: "running", stage: "select_target", cycle: 1,
+    message: "第 1 轮：按 BASE 接触点 Z 320.0 mm 优先选择 instance / 吸取位 top",
+  }), { request: start, runId: "continuous-1" });
+  await expect(page.locator("#continuous-status")).toContainText("优先高处目标");
+  await expect(page.locator("#continuous-detail")).toContainText("BASE 接触点 Z 320.0 mm");
 
   const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
   await page.evaluate(({ request, runId, png }) => (window as any).poseSocket.emit({
