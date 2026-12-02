@@ -6,6 +6,7 @@ ROS 2 Humble 控制平台，支持 RealMan RM65 多臂控制。当前生产只�
 - **遥操作**：Web 键盘、Pika 手持设备（位置 / 速度 / Mixed）、Xbox 手柄，由行为树输入模式统一选择控制权。
 - **行为树**：常驻输入路由器、分阶段 MoveJ 任务树、只读运行监视器。
 - **末端与感知**：左右两个 42D 开合夹爪共用串口；两路 Orbbec 腕部相机 + 两路 Orbbec 全局相机、ChArUco 手眼标定。
+- **供料器（可选）**：独立 ROS 串口节点，Web 主控制台手动触发；时长由 `config/ros/flexible_feeder.yaml` 固定配置，`docker compose up -d flexible_feeder` 按需启动。
 - **策略**：OpenPI WebSocket ⇄ ROS 2 的 VLA 策略桥。
 - **数据**：只订阅驱动输出的录制平台（MCAP/JPEG、预检、LeRobot v3 导出）和 Web 回放整理页。
 - **底座**：RM65 URDF、三臂 TF 与 RViz 2；Web 控制台带 URDF 影子。

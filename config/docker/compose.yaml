@@ -266,6 +266,16 @@ services:
       - grasp_dry_run:=${REALMAN_GRASP_DRY_RUN:-false}
       - joint_record_dir:=${REALMAN_JOINT_RECORD_DIR:-/opt/rm65_ws/config/web-control/joint-records}
 
+  # Independent serial owner: opt in with `docker compose up -d flexible_feeder`.
+  # Keeping the device mapping here lets machines without this feeder still
+  # start the normal robot/Web services. Recreate this service after USB replug.
+  flexible_feeder:
+    <<: *realman-common
+    devices:
+      - ${REALMAN_FLEXIBLE_FEEDER_DEVICE:-/dev/tty_flexible_feeder_01}:/dev/tty_flexible_feeder_01
+    restart: unless-stopped
+    command: [ros2, launch, flexible_feeder, flexible_feeder.launch.py]
+
   # Browser action console. It joins an existing ROS graph and serves the
   # packaged URDF/static UI on http://<industrial-host>:8765/.
   realman_web_control:

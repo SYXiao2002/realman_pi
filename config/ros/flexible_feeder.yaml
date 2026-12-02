@@ -1,0 +1,13 @@
+# ESP32-S3 pose_relay GPIO13 trigger. The firmware times the high level and
+# lowers it automatically; no host-side sleep or follow-up low command is needed.
+flexible_feeder:
+  ros__parameters:
+    # Stable udev alias; when using Compose this is the path INSIDE the container.
+    serial_port: /dev/tty_flexible_feeder_01
+    baudrate: 115200  # USB CDC connection settings: 8N1, no flow control.
+    # Fixed high-level duration, integer milliseconds, 1..4294967295.
+    # Web/Trigger requests cannot override it. Restart the node after editing.
+    # read_serial.py's --seconds is a diagnostic listening window, not this duration.
+    pulse_ms: 500
+    write_timeout_sec: 0.5  # Positive finite serial write budget, seconds.
+    reconnect_interval_sec: 2.0  # Reopen offline ports; NEVER replay failed commands.

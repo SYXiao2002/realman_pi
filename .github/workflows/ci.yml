@@ -44,12 +44,13 @@ jobs:
         with:
           python-version: "3.10"
       - name: Install test dependencies
-        run: python -m pip install pytest pyyaml numpy aiohttp
+        run: python -m pip install pytest pyyaml numpy aiohttp pyserial
       - name: Run the suites that import without rclpy
         run: |
           set -e
           for suite in \
             src/driver/realman_robot_driver:test \
+            src/driver/flexible_feeder:test \
             src/driver/realman_web_control:test \
             src/driver/realman_msgs:test \
             src/gripper/gripper_ros2:test \
