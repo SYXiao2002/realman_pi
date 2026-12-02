@@ -66,7 +66,13 @@ def validate_config(config, suction):
     if (type(second_prepare) not in (int, float) or not math.isfinite(second_prepare)
             or not 0 <= second_prepare < prepare_distance):
         raise ValueError("configure second_prepare_distance_m between zero and prepare_distance_m")
-    positive(config, "lift_height_m")
+    lift_height = positive(config, "lift_height_m")
+    minimum_lift_height = positive(config, "minimum_lift_height_m")
+    if minimum_lift_height > lift_height:
+        raise ValueError("configure minimum_lift_height_m no greater than lift_height_m")
+    blend_radius = config.get("home_place_blend_radius_percent")
+    if type(blend_radius) is not int or not 0 <= blend_radius <= 100:
+        raise ValueError("configure home_place_blend_radius_percent in 0..100")
     joint_tolerance = config.get("joint_tolerance_deg", .25)
     if (type(joint_tolerance) not in (int, float) or not math.isfinite(joint_tolerance)
             or joint_tolerance <= 0):
@@ -229,7 +235,8 @@ class MotionController:
                                  position_tolerance_m=c["position_tolerance_m"], angular_tolerance_rad=c["angular_tolerance_rad"],
                                  prepare_distance_m=c["prepare_distance_m"],
                                  contact_offset_m=c.get("contact_offset_m", 0.0),
-                                 lift_position_tolerance_m=c.get("lift_position_tolerance_m"))
+                                 lift_position_tolerance_m=c.get("lift_position_tolerance_m"),
+                                 minimum_lift_height_m=c["minimum_lift_height_m"])
                 self.cancel.clear()
                 self.cancel_reason = ""
                 self.session = {"id": uuid.uuid4().hex, "owner": owner, "jog": jog, "token": "",
@@ -348,24 +355,13 @@ class MotionController:
                 home_joints = (self.port.initial_joints() if configured_home is None else
                                np.asarray(configured_home, dtype=float).copy())
                 home_pose = self.port.forward_kinematics(home_joints)
-                jog.begin_return_home(home_pose)
-                self.reason = "真空开关确认已吸附，正在 MOVEJ 回到初始姿态"
-                feedback(self.status())
-                # Transit and placement are outside the grasp workspace limits.
-                actual = self._execute(actual, home_joints, feedback, command="movej",
-                                       velocity_percent=self.config["home_velocity_percent"],
-                                       check_path=False, finish=False)
-                jog.finish_return_home(actual)
-                self.reason = "初始姿态已确认到位，正在校验固定放置关节目标"
-                feedback(self.status())
-                self._guard()
                 place_joints = np.asarray(self.config["place_joint_degrees"], dtype=float)
-                jog.begin_place(actual, self.port.forward_kinematics(place_joints))
-                self.reason = "初始姿态已确认到位，正在 MOVEJ 前往放置位"
+                place_pose = self.port.forward_kinematics(place_joints)
+                jog.begin_blended_place(home_pose, place_pose)
+                self.reason = "真空确认已吸附，连接 MOVEJ 经过初始姿态并在放置位停稳"
                 feedback(self.status())
-                actual = self._execute(actual, place_joints, feedback, command="movej",
-                                       velocity_percent=self.config["place_velocity_percent"],
-                                       check_path=False, finish=False)
+                actual = self._execute_home_place_trajectory(
+                    home_joints, place_joints, feedback)
                 jog.finish_place(actual)
                 self.reason = "已到达放置位，正在关闭吸盘，确认工具端 0 V"
             else:
@@ -470,6 +466,20 @@ class MotionController:
         if session and session.get("token"):
             self.port.validate(session["token"])
         return True
+
+    def _execute_home_place_trajectory(self, home_joints, place_joints, feedback):
+        self._guard()
+        self.reason = "连接 MOVEJ 经过初始姿态，前往放置位并停稳"
+        feedback(self.status())
+        session = self.session
+        self.port.execute_home_place_trajectory(
+            home_joints, place_joints, session["token"], self.cancel, feedback,
+            home_velocity_percent=self.config["home_velocity_percent"],
+            place_velocity_percent=self.config["place_velocity_percent"],
+            home_blend_radius_percent=self.config["home_place_blend_radius_percent"],
+        )
+        self._guard()
+        return self.port.current()
 
     def _execute(self, actual, target, feedback, command="movel", velocity_percent=None,
                  finish=True, check_path=True):

@@ -195,6 +195,8 @@ def test_infer_switches_models_on_one_eu_observation_without_losing_masks(tmp_pa
         assert result["grasps"] == [] and result["motion_ready"] is False
         assert result["motion_waypoints"]["prepare_distance_mm"] == 40
         assert result["motion_waypoints"]["second_prepare_distance_mm"] == 5
+        assert result["motion_waypoints"]["minimum_lift_height_mm"] == 50
+        assert result["motion_waypoints"]["home_place_blend_radius_percent"] == 0
         assert requests[-1]["model_sha256"] == models[object_id]["model_sha256"]
         assert requests[-1]["mask_source"] == mask_source
         np.testing.assert_array_equal(requests[-1]["mask"], mask)

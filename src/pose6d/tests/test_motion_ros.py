@@ -10,7 +10,7 @@ pytest.importorskip("rclpy")
 pytest.importorskip("realman_msgs")
 
 from action_msgs.msg import GoalStatus
-from realman_msgs.action import ExecuteMotion
+from realman_msgs.action import ExecuteMotion, ExecuteTrajectory
 from realman_msgs.srv import SetToolPower
 from std_srvs.srv import Trigger
 
@@ -442,6 +442,66 @@ def goal_result(status=GoalStatus.STATUS_SUCCEEDED, *, success=True, terminal=Ex
     result = ExecuteMotion.Result()
     result.success, result.terminal_state, result.api2_status, result.message = success, terminal, 0, "done"
     return SimpleNamespace(status=status, result=result)
+
+
+def trajectory_result(status=GoalStatus.STATUS_SUCCEEDED, *, success=True,
+                      terminal=ExecuteTrajectory.Result.SUCCEEDED, completed=2):
+    result = ExecuteTrajectory.Result()
+    result.success, result.terminal_state, result.api2_status = success, terminal, 0
+    result.completed_waypoints, result.message = completed, "done"
+    result.final_joint_degrees = [0.] * 6
+    return SimpleNamespace(status=status, result=result)
+
+
+def test_home_place_trajectory_blends_home_and_stops_at_verified_place(monkeypatch):
+    import numpy as np
+    import threading
+
+    action = Action(Handle(trajectory_result()))
+    adapter, _stop = port(monkeypatch, Action())
+    adapter.trajectory_action = action
+    adapter.config.update({"timeout_sec": 30, "joint_tolerance_deg": .25})
+    place = np.array([95.045, 11.965, 106.228, -1.437, 54.787, 10.14])
+    adapter._settled_joints = lambda: np.deg2rad(place)
+
+    adapter.execute_home_place_trajectory(
+        [10., 12., 106., -1., 55., 10.], place, "lease-token", threading.Event(),
+        lambda _feedback: None, home_velocity_percent=30, place_velocity_percent=20,
+        home_blend_radius_percent=5)
+
+    sent = action.goal
+    assert sent.reference_type == ExecuteTrajectory.Goal.BASE and sent.reference_name == "base"
+    assert sent.timeout_sec == 60. and sent.task_token == "lease-token"
+    assert len(sent.waypoints) == 2
+    home, target = sent.waypoints
+    assert home.command == target.command == ExecuteTrajectory.Goal.MOVEJ
+    assert list(home.joint_degrees) == pytest.approx([10., 12., 106., -1., 55., 10.])
+    assert home.velocity_percent == 30 and home.blend_radius_percent == 5
+    assert list(target.joint_degrees) == pytest.approx(place)
+    assert target.velocity_percent == 20 and target.blend_radius_percent == 0
+    assert adapter.action_uncertain() is False
+
+
+@pytest.mark.parametrize(("completed", "readback", "message"), [
+    (1, [95.045, 11.965, 106.228, -1.437, 54.787, 10.14], "both waypoints"),
+    (2, [95.5, 11.965, 106.228, -1.437, 54.787, 10.14], "joint readback"),
+])
+def test_home_place_trajectory_rejects_partial_or_inaccurate_place(
+        monkeypatch, completed, readback, message):
+    import numpy as np
+    import threading
+
+    action = Action(Handle(trajectory_result(completed=completed)))
+    adapter, _stop = port(monkeypatch, Action())
+    adapter.trajectory_action = action
+    adapter._settled_joints = lambda: np.deg2rad(readback)
+    place = [95.045, 11.965, 106.228, -1.437, 54.787, 10.14]
+
+    with pytest.raises((MotionExecutionError, ValueError), match=message):
+        adapter.execute_home_place_trajectory(
+            [10., 12., 106., -1., 55., 10.], place, "lease-token", threading.Event(),
+            lambda _feedback: None, home_velocity_percent=30, place_velocity_percent=20,
+            home_blend_radius_percent=5)
 
 
 def test_motion_path_checks_workspace_without_ik_service(monkeypatch):

@@ -8,7 +8,8 @@ import numpy as np
 from action_msgs.msg import GoalStatus
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
-from realman_msgs.action import ExecuteMotion
+from realman_msgs.action import ExecuteMotion, ExecuteTrajectory
+from realman_msgs.msg import MotionWaypoint
 from realman_msgs.srv import (
     ForwardKinematics,
     GetCurrentPose,
@@ -66,6 +67,8 @@ class MotionRosPort:
         self.select_tool_client = node.create_client(SelectFrame, f"/{arm}/coordinates/select_tool", callback_group=self.group)
         self.stop_client = node.create_client(Trigger, f"/{arm}/stop", callback_group=self.group)
         self.action = ActionClient(node, ExecuteMotion, f"/{arm}/execute_motion", callback_group=self.group)
+        self.trajectory_action = ActionClient(
+            node, ExecuteTrajectory, f"/{arm}/execute_trajectory", callback_group=self.group)
         self.coordinates = None
         self.coordinates_at = 0.0
         self.coordinate_lock = threading.Lock()
@@ -668,6 +671,110 @@ class MotionRosPort:
                                f"{self.config['timeout_sec'] + self.config['service_timeout_sec']:g}s "
                                f"(elapsed {elapsed:.3f}s); "
                                "terminal outcome is unknown; retaining task lease")
+        finally:
+            with self.goal_lock:
+                self.active_goal = None
+
+    def execute_home_place_trajectory(
+            self, home_joints, place_joints, token, cancel, feedback, *,
+            home_velocity_percent, place_velocity_percent, home_blend_radius_percent):
+        """Blend through home and stop at the exact place joint target."""
+        home = self._joint_vector(home_joints)
+        place = self._joint_vector(place_joints)
+        if not 0 <= home_blend_radius_percent <= 100:
+            raise ValueError("home blend radius must be in 0..100 percent")
+        if not self.trajectory_action.wait_for_server(timeout_sec=self.config["service_timeout_sec"]):
+            raise TimeoutError(
+                f"ROS action /{self.arm}/execute_trajectory unavailable after "
+                f"{self.config['service_timeout_sec']:g}s waiting for action discovery")
+
+        trajectory_timeout = 2.0 * float(self.config["timeout_sec"])
+        goal = ExecuteTrajectory.Goal()
+        goal.reference_type, goal.reference_name = ExecuteTrajectory.Goal.BASE, "base"
+        goal.timeout_sec = trajectory_timeout
+        goal.task_token = token
+        home_waypoint = MotionWaypoint()
+        home_waypoint.command = ExecuteTrajectory.Goal.MOVEJ
+        home_waypoint.joint_degrees = home.tolist()
+        home_waypoint.velocity_percent = home_velocity_percent
+        home_waypoint.blend_radius_percent = home_blend_radius_percent
+        place_waypoint = MotionWaypoint()
+        place_waypoint.command = ExecuteTrajectory.Goal.MOVEJ
+        place_waypoint.joint_degrees = place.tolist()
+        place_waypoint.velocity_percent = place_velocity_percent
+        place_waypoint.blend_radius_percent = 0
+        goal.waypoints = [home_waypoint, place_waypoint]
+
+        with self.goal_lock:
+            self.unknown_action = True
+        future = self.trajectory_action.send_goal_async(goal)
+        try:
+            handle = self._wait_future(
+                future, self.config["service_timeout_sec"],
+                operation=f"ROS action /{self.arm}/execute_trajectory goal acceptance")
+        except Exception:
+            if not future.done():
+                future.add_done_callback(self._cancel_late_goal)
+            try:
+                self.interrupt()
+            except Exception:
+                pass
+            raise
+        if not handle.accepted:
+            with self.goal_lock:
+                self.unknown_action = False
+            raise ValueError("driver rejected the home-to-place trajectory")
+        with self.goal_lock:
+            self.active_goal = handle
+        try:
+            result_future = handle.get_result_async()
+        except Exception:
+            self.interrupt()
+            raise
+
+        started = time.monotonic()
+        deadline = started + trajectory_timeout + self.config["service_timeout_sec"]
+        cancel_sent = False
+        try:
+            while time.monotonic() < deadline:
+                if cancel.is_set() and not cancel_sent:
+                    cancel_sent = True
+                    handle.cancel_goal_async()
+                if result_future.done():
+                    try:
+                        wrapped = result_future.result()
+                    except Exception:
+                        self.interrupt()
+                        raise
+                    result = wrapped.result
+                    if (wrapped.status != GoalStatus.STATUS_SUCCEEDED or not result.success
+                            or result.terminal_state != ExecuteTrajectory.Result.SUCCEEDED
+                            or result.api2_status != 0 or result.completed_waypoints != 2):
+                        with self.goal_lock:
+                            self.unknown_action = False
+                        api2_detail = (f" (API2 status {result.api2_status})"
+                                       if result.api2_status != 0 else "")
+                        raise MotionExecutionError(
+                            "home-to-place trajectory did not complete both waypoints"
+                            f"{api2_detail}: {result.message}",
+                            api2_status=result.api2_status, command="EXECUTE_TRAJECTORY")
+                    with self.goal_lock:
+                        self.unknown_action = False
+                    actual_joints = np.rad2deg(self._settled_joints())
+                    if np.max(np.abs(actual_joints - place)) > self.config.get("joint_tolerance_deg", .25):
+                        raise ValueError("trajectory final joint readback does not match the place target")
+                    return
+                time.sleep(.01)
+
+            if not cancel_sent:
+                handle.cancel_goal_async()
+            result_future.add_done_callback(self._observe_late_result)
+            elapsed = time.monotonic() - started
+            self.interrupt()
+            raise TimeoutError(
+                f"ROS action /{self.arm}/execute_trajectory result timed out after "
+                f"{trajectory_timeout + self.config['service_timeout_sec']:g}s "
+                f"(elapsed {elapsed:.3f}s); terminal outcome is unknown; retaining task lease")
         finally:
             with self.goal_lock:
                 self.active_goal = None

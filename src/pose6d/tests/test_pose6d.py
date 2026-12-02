@@ -94,6 +94,17 @@ def test_transit_speed_configuration_rejects_invalid_percentages(key, speed):
         validate_config(config, controller.suction)
 
 
+def test_transit_blend_configuration_requires_valid_percent_and_minimum_lift():
+    controller, _port, _obs, config = motion_setup()
+    config["home_place_blend_radius_percent"] = 101
+    with pytest.raises(ValueError, match="home_place_blend_radius_percent"):
+        validate_config(config, controller.suction)
+    config["home_place_blend_radius_percent"] = 5
+    config["minimum_lift_height_m"] = config["lift_height_m"] + .001
+    with pytest.raises(ValueError, match="minimum_lift_height_m"):
+        validate_config(config, controller.suction)
+
+
 @pytest.mark.parametrize("home", [[1, 2, 3], [float("nan")] * 6])
 def test_yaml_home_requires_six_finite_joint_angles(home):
     controller, _port, _obs, config = motion_setup()
@@ -166,7 +177,8 @@ def _jog_session_at_suction_position():
     contact_frame = np.diag([1., -1., -1., 1.])
     session = JogSession(contact_frame, [0, 0, 1], np.eye(4), min_m=-.01, max_m=.05,
                          max_step_m=.01, position_tolerance_m=.002,
-                         angular_tolerance_rad=.035, lift_position_tolerance_m=.005)
+                         angular_tolerance_rad=.035, lift_position_tolerance_m=.005,
+                         minimum_lift_height_m=.08)
     prepare = session.prepare()
     session.finish(True, prepare)
     second_prepare = session.begin_auto_suction(prepare, .01)
@@ -195,6 +207,15 @@ def test_vertical_lift_reports_position_and_angle_errors_above_its_tolerance():
     with pytest.raises(ValueError, match=r"vertical lift pose: position_error_m=0\.006000 \(limit 0\.005000\)"):
         session.finish_lift(actual)
     assert session.state == "lifting"
+
+
+def test_vertical_lift_requires_minimum_measured_base_z_travel():
+    session, lift_target = _jog_session_at_suction_position()
+    short_lift = lift_target.copy()
+    short_lift[2, 3] -= .025
+
+    with pytest.raises(ValueError, match="below the configured minimum 0.080000 m"):
+        session.finish_lift(short_lift)
 
 
 def test_observation_freezes_data_and_rejects_stale_result():
@@ -389,7 +410,9 @@ def motion_setup(*, execute_error=None, unknown=False, holding=True, clock=time.
         "enabled": True, "tool_name": "suction_tcp", "T_contact_tcp": T_contact_tcp.tolist(),
         "min_distance_m": -.02, "max_distance_m": .08, "contact_offset_m": .005, "max_step_m": .1,
         "velocity_percent": 10, "prepare_distance_m": .04, "second_prepare_distance_m": .005,
-        "lift_height_m": .05, "prepare_velocity_percent": 10, "approach_velocity_percent": 20,
+        "lift_height_m": .05, "minimum_lift_height_m": .04,
+        "home_place_blend_radius_percent": 5,
+        "prepare_velocity_percent": 10, "approach_velocity_percent": 20,
         "contact_velocity_percent": 5, "lift_velocity_percent": 10,
         "home_velocity_percent": 11, "place_velocity_percent": 12, "return_velocity_percent": 13,
         "timeout_sec": 2., "position_tolerance_m": .001,
@@ -414,6 +437,7 @@ def motion_setup(*, execute_error=None, unknown=False, holding=True, clock=time.
             self.commands = []
             self.velocities = []
             self.operations = []
+            self.trajectories = []
             self.unknown = unknown
             self.holding = holding
             self.home_joints = np.array([10., 12., 106., -1., 55., 10.])
@@ -437,8 +461,7 @@ def motion_setup(*, execute_error=None, unknown=False, holding=True, clock=time.
             return self.home_joints.copy()
         def forward_kinematics(self, joints):
             if np.array_equal(joints, self.place_joints):
-                assert controller.status()["state"] == "at_home"
-                np.testing.assert_allclose(self.pose, self.home_pose)
+                assert controller.status()["state"] == "lifted"
                 self.operations.append(("place_fk", None))
             return self.joint_poses[tuple(joints)].copy()
         def wait_vacuum_holding(self, cancel):
@@ -456,6 +479,19 @@ def motion_setup(*, execute_error=None, unknown=False, holding=True, clock=time.
             self.velocities.append(velocity_percent)
             self.operations.append((command, velocity_percent))
             self.pose = self.joint_poses[tuple(target)].copy() if command == "movej" else target.copy()
+        def execute_home_place_trajectory(self, home, place, token, cancel, feedback, *,
+                                          home_velocity_percent, place_velocity_percent,
+                                          home_blend_radius_percent):
+            if execute_error: raise RuntimeError(execute_error)
+            if cancel.is_set(): raise RuntimeError("canceled")
+            home, place = np.asarray(home), np.asarray(place)
+            self.trajectories.append((home.copy(), place.copy(), home_blend_radius_percent))
+            self.commands.extend(["movej", "movej"])
+            self.executed_targets.extend([home.copy(), place.copy()])
+            self.velocities.extend([home_velocity_percent, place_velocity_percent])
+            self.operations.append(("trajectory", home_velocity_percent, place_velocity_percent,
+                                    home_blend_radius_percent))
+            self.pose = self.place_pose.copy()
         def set_tool_power(self, enabled, token):
             assert token == "token" and self.busy
             self.operations.append(("power", enabled))
@@ -573,7 +609,7 @@ def test_automatic_suction_uses_configured_points_speeds_and_returns_after_relea
     assert port.operations == ([("movej_p", 10), ("power", True), ("movel", 20),
                                ("movel", 5), ("movel", 10), ("vacuum", True)]
                               + ([("initial_joints", None)] if home_source == "controller" else [])
-                              + [("movej", 11), ("place_fk", None), ("movej", 12),
+                              + [("place_fk", None), ("trajectory", 11, 12, 5),
                                  ("power", False), ("movej", 13)])
     assert complete["tool_power"]["voltage_v"] == 0
     first, contact, lift = [target for _actual, target in port.targets[1:]]
@@ -581,6 +617,7 @@ def test_automatic_suction_uses_configured_points_speeds_and_returns_after_relea
     np.testing.assert_array_equal(port.executed_targets[-3], home_joints)
     np.testing.assert_array_equal(port.executed_targets[-2], config["place_joint_degrees"])
     np.testing.assert_array_equal(port.executed_targets[-1], home_joints)
+    assert len(port.trajectories) == 1 and port.trajectories[0][2] == 5
     assert np.linalg.norm(first[:3, 3] - port.targets[0][1][:3, 3]) == pytest.approx(.035)
     assert np.linalg.norm(contact[:3, 3] - first[:3, 3]) == pytest.approx(.01)
     assert contact[2, 3] == pytest.approx(first[2, 3] - .01)
@@ -609,6 +646,28 @@ def test_automatic_suction_without_object_turns_off_and_returns_to_initial_postu
     assert ("power", False) in port.operations
     assert len(port.targets) == 4
     np.testing.assert_allclose(port.pose, port.home_pose, atol=1e-9)
+
+
+def test_automatic_suction_does_not_check_vacuum_or_transit_after_short_lift():
+    controller, port, _obs, _config = motion_setup()
+    prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
+                                   "grasp_id": "g1", "review_confirmed": True}, lambda _event: None)
+    execute = port.execute
+
+    def short_lift(target, token, cancel, feedback, **kwargs):
+        execute(target, token, cancel, feedback, **kwargs)
+        if controller.status()["state"] == "lifting":
+            port.pose[2, 3] -= .02
+
+    port.execute = short_lift
+    with pytest.raises(ValueError, match="below the configured minimum 0.040000 m"):
+        controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]}, lambda _: None)
+
+    assert controller.status()["state"] == "blocked"
+    assert port.operations[-1][0] == "movel"
+    assert not any(operation[0] == "vacuum" for operation in port.operations)
+    assert port.trajectories == []
+    assert controller.status()["tool_power"]["voltage_v"] == 24
 
 
 def test_automatic_prepare_treats_wapr_screening_as_diagnostic():
@@ -688,22 +747,22 @@ def test_automatic_suction_place_requires_confirmed_arrival_before_power_off(fai
     feedback = lambda _event: None
     prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
                                    "grasp_id": "g1", "review_confirmed": True}, feedback)
-    execute = port.execute
+    execute = port.execute_home_place_trajectory
 
-    def fail_place(target, token, cancel, callback, **kwargs):
-        placing = controller.status()["state"] == "placing"
+    def fail_place(home, place, token, cancel, callback, **kwargs):
+        placing = controller.status()["state"] == "transiting_to_place"
         if placing and failure == "action":
-            raise RuntimeError("place action failed")
+            raise RuntimeError("place trajectory failed")
         if placing and failure == "stop":
             controller.stop("client", prepared["session_id"])
-        execute(target, token, cancel, callback, **kwargs)
+        execute(home, place, token, cancel, callback, **kwargs)
         if placing and failure == "position":
             port.pose[0, 3] += .01
         if placing and failure == "orientation":
             port.pose[:3, :3] = port.pose[:3, :3] @ np.diag([-1, -1, 1])
 
-    port.execute = fail_place
-    with pytest.raises((RuntimeError, ValueError), match="place|canceled"):
+    port.execute_home_place_trajectory = fail_place
+    with pytest.raises((RuntimeError, ValueError), match="place|trajectory|canceled"):
         controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]}, feedback)
 
     assert controller.status()["state"] == "blocked"
@@ -712,29 +771,29 @@ def test_automatic_suction_place_requires_confirmed_arrival_before_power_off(fai
 
 
 @pytest.mark.parametrize("failure", ["initial_query", "action", "position", "orientation", "place_fk", "stop"])
-def test_automatic_suction_requires_confirmed_initial_posture_before_placement(failure):
+def test_automatic_suction_requires_valid_transit_targets_before_power_off(failure):
     controller, port, _obs, _config = motion_setup()
     feedback = lambda _event: None
     prepared = controller.prepare({"client_id": "client", "observation_id": "obs", "result_id": "result",
                                    "grasp_id": "g1", "review_confirmed": True}, feedback)
-    execute = port.execute
+    execute_trajectory = port.execute_home_place_trajectory
 
-    def fail_home(target, token, cancel, callback, **kwargs):
-        returning = controller.status()["state"] == "returning_home"
-        if returning and failure == "action":
-            raise RuntimeError("home action failed")
-        if returning and failure == "stop":
+    def fail_trajectory(home, place, token, cancel, callback, **kwargs):
+        transiting = controller.status()["state"] == "transiting_to_place"
+        if transiting and failure == "action":
+            raise RuntimeError("home-to-place trajectory failed")
+        if transiting and failure == "stop":
             controller.stop("client", prepared["session_id"])
-        execute(target, token, cancel, callback, **kwargs)
-        if returning and failure == "position":
+        execute_trajectory(home, place, token, cancel, callback, **kwargs)
+        if transiting and failure == "position":
             port.pose[0, 3] += .01
-        if returning and failure == "orientation":
+        if transiting and failure == "orientation":
             port.pose[:3, :3] = port.pose[:3, :3] @ np.diag([-1, -1, 1])
 
     def fail_query(*_args):
         raise ValueError("initial posture or placement FK unavailable")
 
-    port.execute = fail_home
+    port.execute_home_place_trajectory = fail_trajectory
     if failure == "initial_query":
         port.initial_joints = fail_query
     if failure == "place_fk":
@@ -744,9 +803,9 @@ def test_automatic_suction_requires_confirmed_initial_posture_before_placement(f
                 return fail_query()
             return forward_kinematics(joints)
         port.forward_kinematics = fail_place_fk
-    with pytest.raises((RuntimeError, ValueError), match="home|initial posture|canceled"):
+    with pytest.raises((RuntimeError, ValueError), match="home|place|trajectory|initial posture|canceled"):
         controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]}, feedback)
-    assert port.commands.count("movej") <= 1
+    assert len(port.trajectories) <= (0 if failure in ("initial_query", "place_fk") else 1)
     assert controller.status()["state"] == "blocked"
     assert controller.status()["tool_power"]["voltage_v"] == 24
     assert ("power", False) not in port.operations

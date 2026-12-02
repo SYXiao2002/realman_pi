@@ -15,21 +15,23 @@ class JogSession:
     def __init__(self, contact, outward_normal, T_contact_tcp, *, min_m, max_m,
                  max_step_m, position_tolerance_m, angular_tolerance_rad,
                  prepare_distance_m=.04, contact_offset_m=0.0,
-                 lift_position_tolerance_m=None):
+                 lift_position_tolerance_m=None, minimum_lift_height_m=0.0):
         self.contact = rigid(contact).copy()
         self.normal = np.asarray(outward_normal, dtype=float).copy()
         self.tool = rigid(T_contact_tcp).copy()
         lift_position_tolerance_m = (position_tolerance_m if lift_position_tolerance_m is None
                                      else lift_position_tolerance_m)
         values = (min_m, max_m, max_step_m, position_tolerance_m, angular_tolerance_rad,
-                  lift_position_tolerance_m, prepare_distance_m, contact_offset_m)
+                  lift_position_tolerance_m, prepare_distance_m, contact_offset_m,
+                  minimum_lift_height_m)
         if any(not math.isfinite(v) for v in values):
             raise ValueError("jog limits must be finite")
         if (not min_m < 0 or contact_offset_m < 0
                 or not min_m <= -contact_offset_m <= max_m
                 or not min_m <= 0 < prepare_distance_m <= max_m
                 or min(max_step_m, position_tolerance_m, angular_tolerance_rad,
-                       lift_position_tolerance_m) <= 0):
+                       lift_position_tolerance_m) <= 0
+                or minimum_lift_height_m < 0):
             raise ValueError("invalid jog limits or tolerances")
         tcp_target(self.contact, self.normal, 0, self.tool)
         self.min_m, self.max_m = min_m, max_m
@@ -39,6 +41,7 @@ class JogSession:
         self.position_tolerance_m = position_tolerance_m
         self.angular_tolerance_rad = angular_tolerance_rad
         self.lift_position_tolerance_m = lift_position_tolerance_m
+        self.minimum_lift_height_m = minimum_lift_height_m
         self.state = "review"
         self.confirmed_m = None
         self.pending_m = None
@@ -103,6 +106,7 @@ class JogSession:
         self._check_pose(actual_tcp, self.contact_distance_m)
         if not math.isfinite(lift_height_m) or lift_height_m <= 0:
             raise ValueError("lift height must be positive")
+        self.lift_start_z = rigid(actual_tcp)[2, 3]
         self.lift_target = rigid(actual_tcp).copy()
         self.lift_target[2, 3] += lift_height_m
         self.state = "lifting"
@@ -111,6 +115,13 @@ class JogSession:
     def finish_lift(self, actual_tcp):
         if self.state != "lifting" or not hasattr(self, "lift_target"):
             raise ValueError("vertical lift has no pending target")
+        actual = rigid(actual_tcp)
+        achieved_height = actual[2, 3] - self.lift_start_z
+        if achieved_height < self.minimum_lift_height_m:
+            raise ValueError(
+                f"vertical lift height {achieved_height:.6f} m is below the configured minimum "
+                f"{self.minimum_lift_height_m:.6f} m"
+            )
         self._check_target_pose(actual_tcp, self.lift_target, "vertical lift pose",
                                 position_tolerance_m=self.lift_position_tolerance_m)
         self.confirmed_m, self.pending_m, self.state = None, None, "lifted"
@@ -141,8 +152,16 @@ class JogSession:
         self.state = "placing"
         return self.place_target.copy()
 
+    def begin_blended_place(self, home_pose, target_pose):
+        if self.state != "lifted":
+            raise ValueError("blended placement requires a confirmed vertical lift")
+        self.home_target = rigid(home_pose).copy()
+        self.place_target = rigid(target_pose).copy()
+        self.state = "transiting_to_place"
+        return self.place_target.copy()
+
     def finish_place(self, actual_tcp):
-        if self.state != "placing" or not hasattr(self, "place_target"):
+        if self.state not in ("placing", "transiting_to_place") or not hasattr(self, "place_target"):
             raise ValueError("placement has no pending target")
         self._check_target_pose(actual_tcp, self.place_target, "place pose")
         self.state = "placed"
