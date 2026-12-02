@@ -308,7 +308,7 @@ T_base_tcp = T_base_flange(t_capture) × T_flange_color
 
 ## 单臂标定接入
 
-先通过[单臂手眼标定](./camera-calibration)保存对应臂的求解结果，再显式导入：
+在 [相机标定页](./camera-calibration)选择左右腕已求解会话并点击“使用所选会话更新布局与外参”，即可同时写入基座布局和两臂手眼外参。只需导入单臂外参而不更新布局时，可用下面的命令：
 
 ```bash
 PYTHONPATH=src/grasp/grasp_bridge python3 -m grasp_bridge.calibration_import \
@@ -316,7 +316,7 @@ PYTHONPATH=src/grasp/grasp_bridge python3 -m grasp_bridge.calibration_import \
   --result logs/camera_calibration/<session>/calibration_result.json
 ```
 
-导入会核对会话、相机安装、臂、坐标与内容哈希，将矩阵写入忽略提交的 `camera_extrinsics.local.yaml`。导入数据由 Web 评估和行为树共用；操作者负责确认它与现场安装相符。
+单臂导入会核对会话、相机安装、臂、坐标与内容哈希，将矩阵写入忽略提交的 `camera_extrinsics.local.yaml`。标定页的组合按钮会对左右臂执行同样的校验并保留备份。导入数据由 Web 评估、行为树和 pose6d 共用；操作者负责确认它与现场安装相符。
 
 桥接直接使用经审阅的法兰到 color optical 矩阵，不额外发布相机安装 TF。设备内部 depth/color optical 关系仍由相机驱动发布；同一 frame 不得有两个 parent。
 

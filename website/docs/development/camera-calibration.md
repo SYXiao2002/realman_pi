@@ -137,7 +137,9 @@ string message
 
 更新保持左臂布局不变，以左臂当前布局为参考写回右臂 `x/y/z/roll/pitch/yaw`，中臂保持原值。复用 `layout_update.py` 保留 YAML 注释，写入前生成同目录 `.yaml.bak`，随后原子替换；写回失败时 `success: false`。采样、求解、布局写回互斥。
 
-`layout_config_file` launch/node 参数指定目标文件，默认与标定配置同目录的 `three_robots.yaml`；主 bringup 使用其实际加载的布局文件，Docker 中该目录需要可写挂载。更新影响下次 bringup，当前 `static_transform_publisher` 不自动重启。此服务只更新基座布局，不发布相机外参 TF，也不改变抓取验收状态。
+`layout_config_file` launch/node 参数指定目标文件，默认与标定配置同目录的 `three_robots.yaml`；主 bringup 使用其实际加载的布局文件，Docker 中该目录需要可写挂载。更新影响下次 bringup，当前 `static_transform_publisher` 不自动重启。
+
+Web 页的“使用所选会话更新布局与外参”会用同一对已求解的左右腕会话同时更新 `three_robots.yaml` 的基座相对布局，并把两臂 `tool_to_camera` 写入 `camera_extrinsics.local.yaml`，分别生成 `.bak`。两份结果必须属于当前配置的相机、安装与坐标系，且内容哈希、内参与求解阈值校验通过。手眼变换可供抓取/位姿流程读取；新基座 TF 仍要重新 bringup 才生效。操作者仍需确认左右会话中的标定板物理位置一致；固定板 VERIFY 可在写入前单独执行。
 
 ```bash
 ros2 service call /camera_calibration/update_layout \
@@ -228,7 +230,7 @@ ros2 service call /camera_calibration/solve \
 
 ## Web 标定页面
 
-启动 `realman_web_control` 后访问 `http://<工控机>:8765/calibration.html`，也可从控制页“相机标定”进入。页面通过已有 WebSocket 发送单数 `arm_id` 的 `capture_calibration_sample` 和 `solve_calibration` 消息，展示当前腕健康状态、采样计数、检测预览与最终 JSON。它不发送机器人运动命令。“更新双臂布局”分别列出已求解的左、右会话；选择后点击按钮，通过 `update_calibration_layout` WebSocket 消息调用上述服务，并显示备份路径和重启提示。
+启动 `realman_web_control` 后访问 `http://<工控机>:8765/calibration.html`，也可从控制页“相机标定”进入。页面通过已有 WebSocket 发送单数 `arm_id` 的 `capture_calibration_sample` 和 `solve_calibration` 消息，展示当前腕健康状态、采样计数、检测预览与最终 JSON。它不发送机器人运动命令。“使用所选会话更新布局与外参”分别列出已求解的左、右会话；选择后点击按钮，通过 `update_calibration_layout` WebSocket 消息一次性更新基座布局和两臂手眼外参，并显示两份备份路径和重启提示。
 
 默认选择右臂。切换到左臂后，当前会话、预览和结果会清空，要求新建或加载左臂会话。请求进行中禁用切臂、加载、清理与删除操作，避免把结果关联到另一臂。预览通过 `/api/calibration/preview/<relative-log-path>` 提供，限定在日志根目录下的 PNG/JPEG。
 
