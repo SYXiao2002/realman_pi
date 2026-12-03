@@ -132,7 +132,7 @@ npm run test:web-control -- pose6d.spec.ts
 
 “吸盘与运动”中的右臂工具端电源开关控制电磁阀：24 V 开启吸盘，0 V 关闭吸盘。手动切换调用 `/r/tool_power`，等待驱动回读确认后显示结果；运动会话持有租约时禁用手动切换。
 
-在准备位点击“自动接近并提升”后，bridge 先通过带当前任务令牌的 `/r/tool_power_control` 开启并验证 24 V，再按 `prepare_distance_m → second_prepare_distance_m → -contact_offset_m` 执行 MOVEL 接近和 BASE +Z 提升，当前配置为 `40 → 10 → -5 mm`、提升 `100 mm`。提升并确认真空吸附后，`MOVEJ` 回初始姿态，确认到位后 `MOVEJ` 到固定放置关节角，确认放置到位并关闭吸盘至 0 V，最后再 `MOVEJ` 回同一初始姿态。最后一段的 Action 成功、关节停稳、关节角和 TCP 位姿回读均确认到位后，流程才进入 `completed` 并报告完成。
+在准备位点击“自动接近并提升”后，bridge 先通过带当前任务令牌的 `/r/tool_power_control` 开启并验证 24 V，再按 `prepare_distance_m → second_prepare_distance_m → -contact_offset_m` 执行 MOVEL 接近和 BASE +Z 提升。提升中测得高度并确认真空吸附后，驱动在同一条 connected trajectory 中依次执行 `home → home_place_via_joint_degrees（若配置）→ place`；home 和中间点可分别 blend，place 作为最终点停稳。未确认吸附时只回 home，不经过 via/place；真空仍未知时保持吸盘开启并阻断周期。确认放置到位后关闭吸盘至 0 V，再 `MOVEJ` 回同一初始姿态。Action 成功、关节停稳和最终关节/TCP 回读均确认后，流程才进入 `completed` 并报告完成。
 
 初始姿态由 `motion.home_joint_degrees` 选择：默认 `null` 通过只读 `/r/get_init_pose` 使用控制器网页保存的六轴初始关节角；填入六个角度时使用 YAML 配置。一次自动流程只确定一次初始关节目标，放置前中转和放置后回程共用该目标。放置位使用 `motion.place_joint_degrees`，当前为 `[95.045, 11.965, 106.228, -1.437, 54.787, 10.14]°`。回初始和放置直接使用关节角，FK 仅用于核对 TCP 到位。
 
@@ -145,6 +145,7 @@ npm run test:web-control -- pose6d.spec.ts
 | 吸取接触位 | `contact_offset_m`（向内 5 mm） | `contact_velocity_percent: 5` |
 | BASE +Z 提升 | `lift_height_m`（100 mm） | `lift_velocity_percent: 50` |
 | 放置前回初始 | `home_joint_degrees`（null 或六个角度） | `home_velocity_percent: 10` |
+| 放置路径中间点（可选） | `home_place_via_joint_degrees`（六个角度） | `home_place_via_blend_radius_percent: 100` |
 | 放置 | `place_joint_degrees`（六个角度） | `place_velocity_percent: 10` |
 | 放置后回初始 | 同一个 `home_joint_degrees` | `return_velocity_percent: 10` |
 | 手动点动 | `max_step_m`、有符号距离范围 | `velocity_percent: 10` |
