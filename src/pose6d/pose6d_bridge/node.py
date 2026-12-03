@@ -1400,6 +1400,10 @@ class PoseBridge(Node):
                                          "approach_blend_radius_percent", 100),
                                      "home_place_blend_radius_percent": self.motion_config.get(
                                          "home_place_blend_radius_percent", 0),
+                                     "home_place_via_joint_degrees": self.motion_config.get(
+                                         "home_place_via_joint_degrees"),
+                                     "home_place_via_blend_radius_percent": self.motion_config.get(
+                                         "home_place_via_blend_radius_percent", 0),
                                      "home_joint_degrees": self.motion_config.get("home_joint_degrees"),
                                      "place_joint_degrees": place_joints},
                 "overlay": overlay_url,

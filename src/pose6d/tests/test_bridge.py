@@ -180,7 +180,10 @@ def test_infer_switches_models_on_one_eu_observation_without_losing_masks(tmp_pa
         store=store, models=models, default_object_id="eu_plug",
         settings={"ws_uri": "ws://test", "connect_timeout_sec": 1, "inference_timeout_sec": 1,
                   "cloud_stride": 1, "suction": {"cup_diameter_m": .01}},
-        profile={"base_frame": "r/base_link"}, motion_config={}, observation_owner="owner",
+        profile={"base_frame": "r/base_link"},
+        motion_config={"home_place_via_joint_degrees": [.786, -2.05, 86.885, -6.722, 26.397, 10.13],
+                       "home_place_via_blend_radius_percent": 70},
+        observation_owner="owner",
     )
     bridge.cloud = lambda obs: PoseBridge.cloud(bridge, obs)
     bridge.instance_preview = lambda command: PoseBridge.instance_preview(bridge, command)
@@ -199,6 +202,9 @@ def test_infer_switches_models_on_one_eu_observation_without_losing_masks(tmp_pa
         assert result["motion_waypoints"]["approach_blend_radius_percent"] == 100
         assert result["motion_waypoints"]["lift_home_blend_radius_percent"] == 0
         assert result["motion_waypoints"]["home_place_blend_radius_percent"] == 0
+        assert result["motion_waypoints"]["home_place_via_joint_degrees"] == [
+            .786, -2.05, 86.885, -6.722, 26.397, 10.13]
+        assert result["motion_waypoints"]["home_place_via_blend_radius_percent"] == 70
         assert requests[-1]["model_sha256"] == models[object_id]["model_sha256"]
         assert requests[-1]["mask_source"] == mask_source
         np.testing.assert_array_equal(requests[-1]["mask"], mask)

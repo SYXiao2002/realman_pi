@@ -485,7 +485,10 @@ def test_lift_stream_waits_for_measured_clearance_then_appends_vacuum_branch(
     action = StreamingAction(handle)
     adapter, _stop = port(monkeypatch, Action(), timeout=.03)
     adapter.trajectory_action = action
-    adapter.config.update({"timeout_sec": .2, "joint_tolerance_deg": .25})
+    via = np.array([.786, -2.05, 86.885, -6.722, 26.397, 10.13])
+    adapter.config.update({"timeout_sec": .2, "joint_tolerance_deg": .25,
+                           "home_place_via_joint_degrees": via.tolist(),
+                           "home_place_via_blend_radius_percent": 65})
     adapter.state_timeout_sec = 1
     start_ns = adapter.node.now_ns
     home = np.array([10., 12., 106., -1., 55., 10.])
@@ -507,7 +510,7 @@ def test_lift_stream_waits_for_measured_clearance_then_appends_vacuum_branch(
             return SimpleNamespace(success=True, api2_status=0, pose_position_m=[0., 0., z])
         requests.append(request)
         append_at.append(timer["sleeps"])
-        handle.result_future.finish(trajectory_result(completed=4 if holding is True else 3))
+        handle.result_future.finish(trajectory_result(completed=5 if holding is True else 3))
         return SimpleNamespace(success=True, submitted_waypoints=len(request.waypoints), message="appended")
 
     adapter._service = append
@@ -571,10 +574,14 @@ def test_lift_stream_waits_for_measured_clearance_then_appends_vacuum_branch(
     assert list(appended[0].joint_degrees) == pytest.approx(home)
     assert appended[0].blend_radius_percent == (80 if holding is True else 0)
     if holding is True:
-        assert len(appended) == 2
+        assert len(appended) == 3
         assert appended[1].command == ExecuteTrajectory.Goal.MOVEJ
-        assert list(appended[1].joint_degrees) == pytest.approx(place)
-        assert appended[1].blend_radius_percent == 0
+        assert list(appended[1].joint_degrees) == pytest.approx(via)
+        assert appended[1].velocity_percent == 40
+        assert appended[1].blend_radius_percent == 65
+        assert appended[2].command == ExecuteTrajectory.Goal.MOVEJ
+        assert list(appended[2].joint_degrees) == pytest.approx(place)
+        assert appended[2].blend_radius_percent == 0
         assert timer["vacuum_samples"] >= 2
     else:
         assert len(appended) == 1

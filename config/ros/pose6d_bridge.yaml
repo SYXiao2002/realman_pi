@@ -112,7 +112,11 @@ motion:
   # Lift, detect suction while moving, and append home/place or home-only branch.
   lift_home_blend_radius_percent: 100
   # Transit/placement bypass grasp workspace bounds.
-  place_joint_degrees: [95.045, 11.965, 106.228, -1.437, 54.787, 10.14]
+  # place_joint_degrees: [95.045, 11.965, 106.228, -1.437, 54.787, 10.14]
+  place_joint_degrees: [2.649,38.832,52.131,-1.443,11.445,10.139]
+  # Optional MOVEJ waypoint appended between home and place when vacuum confirms a hold.
+  home_place_via_joint_degrees: [0.786, -2.05, 86.885, -6.722, 26.397, 10.13]
+  home_place_via_blend_radius_percent: 100
   # Each segment has its own SDK speed percentage (integer 1..100).
   prepare_velocity_percent: 100
   approach_velocity_percent: 100

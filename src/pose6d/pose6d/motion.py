@@ -76,6 +76,14 @@ def validate_config(config, suction):
     blend_radius = config.get("home_place_blend_radius_percent")
     if type(blend_radius) is not int or not 0 <= blend_radius <= 100:
         raise ValueError("configure home_place_blend_radius_percent in 0..100")
+    via_joints = config.get("home_place_via_joint_degrees")
+    if via_joints is not None:
+        via = np.asarray(via_joints, dtype=float)
+        if via.shape != (6,) or not np.isfinite(via).all():
+            raise ValueError("configure home_place_via_joint_degrees as null or six finite joint angles")
+        via_blend = config.get("home_place_via_blend_radius_percent")
+        if type(via_blend) is not int or not 0 <= via_blend <= 100:
+            raise ValueError("configure home_place_via_blend_radius_percent in 0..100")
     lift_blend_radius = config.get("lift_home_blend_radius_percent")
     if type(lift_blend_radius) is not int or not 0 <= lift_blend_radius <= 100:
         raise ValueError("configure lift_home_blend_radius_percent in 0..100")

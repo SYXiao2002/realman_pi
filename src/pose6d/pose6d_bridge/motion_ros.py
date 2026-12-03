@@ -920,11 +920,18 @@ class MotionRosPort:
             lift_velocity_percent, lift_blend_radius_percent, home_velocity_percent,
             place_velocity_percent, home_blend_radius_percent, minimum_lift_height_m,
             vacuum_confirm_timeout_sec):
-        """Lift while sensing, then append either home or home-to-place to the live queue."""
+        """Lift while sensing, then append a home-only or home/via/place branch."""
         home = self._joint_vector(home_joints)
         place = self._joint_vector(place_joints)
+        via_config = self.config.get("home_place_via_joint_degrees")
+        via = self._joint_vector(via_config) if via_config is not None else None
+        via_blend = self.config.get(
+            "home_place_via_blend_radius_percent", home_blend_radius_percent
+        )
         if not 0 <= lift_blend_radius_percent <= 100 or not 0 <= home_blend_radius_percent <= 100:
             raise ValueError("lift/home blend radii must be in 0..100 percent")
+        if via is not None and (type(via_blend) is not int or not 0 <= via_blend <= 100):
+            raise ValueError("home/place via blend radius must be in 0..100 percent")
         if not self.action.wait_for_server(timeout_sec=self.config["service_timeout_sec"]):
             raise TimeoutError(f"ROS action /{self.arm}/execute_trajectory unavailable")
         if not self.append_trajectory.wait_for_service(timeout_sec=self.config["service_timeout_sec"]):
@@ -1001,6 +1008,13 @@ class MotionRosPort:
             home_waypoint.blend_radius_percent = home_blend_radius_percent if holding is True else 0
             waypoints = [home_waypoint]
             if holding is True:
+                if via is not None:
+                    via_waypoint = MotionWaypoint()
+                    via_waypoint.command = ExecuteTrajectory.Goal.MOVEJ
+                    via_waypoint.joint_degrees = via.tolist()
+                    via_waypoint.velocity_percent = home_velocity_percent
+                    via_waypoint.blend_radius_percent = via_blend
+                    waypoints.append(via_waypoint)
                 place_waypoint = MotionWaypoint()
                 place_waypoint.command = ExecuteTrajectory.Goal.MOVEJ
                 place_waypoint.joint_degrees = place.tolist()
@@ -1025,7 +1039,7 @@ class MotionRosPort:
                         with self.goal_lock:
                             self.unknown_action = False
                         raise ValueError("streaming lift ended before the measured lift gate was reached")
-                    expected_count = 4 if branch is True else 3
+                    expected_count = (4 + int(via is not None)) if branch is True else 3
                     expected_final = place if branch is True else home
                     if (wrapped.status != GoalStatus.STATUS_SUCCEEDED or not result.success
                             or result.terminal_state != ExecuteTrajectory.Result.SUCCEEDED

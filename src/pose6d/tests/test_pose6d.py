@@ -109,6 +109,24 @@ def test_transit_blend_configuration_requires_valid_percent_and_minimum_lift():
         validate_config(config, controller.suction)
 
 
+@pytest.mark.parametrize("via", [[1, 2, 3], [float("nan")] * 6])
+def test_home_place_via_configuration_requires_six_finite_joint_angles(via):
+    controller, _port, _obs, config = motion_setup()
+    config["home_place_via_joint_degrees"] = via
+    config["home_place_via_blend_radius_percent"] = 70
+    with pytest.raises(ValueError, match="home_place_via_joint_degrees"):
+        validate_config(config, controller.suction)
+
+
+@pytest.mark.parametrize("blend", [-1, 101, 10.5, True])
+def test_home_place_via_configuration_requires_valid_blend_percent(blend):
+    controller, _port, _obs, config = motion_setup()
+    config["home_place_via_joint_degrees"] = [0.] * 6
+    config["home_place_via_blend_radius_percent"] = blend
+    with pytest.raises(ValueError, match="home_place_via_blend_radius_percent"):
+        validate_config(config, controller.suction)
+
+
 @pytest.mark.parametrize("home", [[1, 2, 3], [float("nan")] * 6])
 def test_yaml_home_requires_six_finite_joint_angles(home):
     controller, _port, _obs, config = motion_setup()
