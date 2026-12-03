@@ -231,7 +231,9 @@ def test_guard_failure_prevents_vibration():
     assert "未在初始位" in run["last_error"]
 
 
-def test_agitation_clears_old_position_cooldown_and_eligible_scene_resets_limit():
+def test_agitation_clears_old_position_cooldown_and_eligible_scene_resets_limit(tmp_path):
+    import json
+
     from pose6d_bridge.node import PoseBridge
 
     good = {"status": "ok", "pose_reliable": True, "selection_status": "eligible",
@@ -239,6 +241,8 @@ def test_agitation_clears_old_position_cooldown_and_eligible_scene_resets_limit(
             "T_camera_object": np.eye(4).tolist(), "screening_status": "pass_screening",
             "suction_contact_z_base_m": .3, "suction_joint_travel_score_deg": 1.}
     bridge, run, _events, ops = make_runner()
+    bridge.continuous_cycle_log = tmp_path / "pose6d_vision" / "continuous_cycles.jsonl"
+    bridge.continuous_cycle_log_lock = threading.Lock()
     bridge.batch_infer = lambda *a: {"results": [low_pose() if run["cycle"] == 2 else good]}
     bridge.select_batch_result = lambda *a: {"result_id": "result"}
     bridge.motion.prepare = lambda *a, **kw: (ops.append("prepare") or {"session_id": "session"})
@@ -263,6 +267,14 @@ def test_agitation_clears_old_position_cooldown_and_eligible_scene_resets_limit(
     assert ops.count("trigger") == 1 and ops.count("prepare") == 2
     assert run["cycle"] == 3 and run["miss_count"] == run["success_count"] == 1
     assert run["consecutive_agitations"] == 0
+    records = [json.loads(line) for line in bridge.continuous_cycle_log.read_text().splitlines()]
+    assert [record["status"] for record in records] == ["miss", "no_candidate", "success"]
+    success = records[-1]
+    assert success["run_id"] == run["run_id"] and success["cycle"] == 3
+    assert success["elapsed_ms"] >= sum(success["timings_ms"].values()) - 1
+    assert {"capture_ms", "segment_ms", "batch_infer_ms", "candidate_filter_ms",
+            "select_target_ms", "prepare_ms", "auto_suction_ms", "close_session_ms"} <= set(
+                success["timings_ms"])
 
 
 def test_waits_actual_returned_pulse_plus_settle_before_recapture(monkeypatch):

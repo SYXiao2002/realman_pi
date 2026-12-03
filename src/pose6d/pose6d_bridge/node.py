@@ -108,6 +108,9 @@ class PoseBridge(Node):
         self.store = ObservationStore()
         self.vision_log = Path(os.environ.get("REALMAN_LOG_ROOT", "/opt/rm65_ws/logs")) / "pose6d_vision" / "timings.jsonl"
         self.vision_log_lock = threading.Lock()
+        self.continuous_cycle_log = (Path(os.environ.get("REALMAN_LOG_ROOT", "/opt/rm65_ws/logs"))
+                                     / "pose6d_vision" / "continuous_cycles.jsonl")
+        self.continuous_cycle_log_lock = threading.Lock()
         self.observation_owner = None
         self.owner_lock = threading.Lock()
         self.disconnected_clients = set()
@@ -490,42 +493,75 @@ class PoseBridge(Node):
         )
         consecutive_service_failures = 0
         fault = None
+        cycle_timing = None
         try:
             while not self.continuous_stop.is_set():
                 cycle = run["cycle"] + 1
+                cycle_timing = PoseBridge._start_continuous_cycle_timing(run, cycle, object_id)
                 self._continuous_update(run, cycle=cycle, stage="capture", target_instance_id="",
                                         cooled_count=0, last_error="", candidate_reason="", message=f"第 {cycle} 轮：采集新帧")
                 try:
+                    capture_started = time.perf_counter()
                     self.motion.invalidate_review(client)
                     capture = self.capture(object_id)
+                    PoseBridge._record_cycle_stage_time(cycle_timing, "capture_ms", capture_started)
                     observation_id = capture["observation_id"]
+                    cycle_timing["observation_id"] = observation_id
                     if capture.get("T_base_camera") is None:
                         raise ValueError(f"capture-time hand-eye transform is unavailable: {capture.get('calibration')}")
                     self.emit(client, request_id, {**capture, "run_id": run["run_id"], "cycle": cycle})
                     self._continuous_update(run, stage="segment", message=f"第 {cycle} 轮：YOLO 检测和 SAM2 分割")
+                    PoseBridge._start_cycle_stage(cycle_timing, "segment")
+                    segment_started = time.perf_counter()
                     instances = self.segment({"observation_id": observation_id, "request_id": request_id},
-                                             client, run_id=run["run_id"])
+                                             client, run_id=run["run_id"], cycle=cycle)
+                    PoseBridge._record_cycle_stage_time(cycle_timing, "segment_ms", segment_started)
                     self.emit(client, request_id, {**instances, "run_id": run["run_id"], "cycle": cycle})
                     detection_rows = instances.get("detections", [])
                     valid_instances = [item for item in detection_rows
                                        if item.get("status") == "ok" and int(item.get("valid_depth_pixels", 0)) >= 4]
+                    cycle_timing["detection_count"] = len(detection_rows)
+                    cycle_timing["valid_instance_count"] = len(valid_instances)
+                    for key, value in (instances.get("timings") or {}).items():
+                        if isinstance(value, (int, float)) and math.isfinite(value):
+                            cycle_timing["vision_timings_ms"][key] = round(float(value), 2)
                     run["cycle"] = cycle
                     if not valid_instances:
                         consecutive_service_failures = 0
                         run["empty_count"] += 1
                         self._continuous_update(run, stage="no_target",
                                                 message=f"第 {cycle} 轮：没有有效分割目标，等待后重新采集")
+                        PoseBridge._finish_continuous_cycle_timing(self, cycle_timing, "empty_scene")
+                        cycle_timing = None
                         self.continuous_stop.wait(self.continuous_config["empty_scene_wait_sec"])
                         continue
 
                     self._continuous_update(run, stage="wapr_batch",
                                             message=f"第 {cycle} 轮：WAPR batch 解算 {len(valid_instances)} 个实例")
+                    PoseBridge._start_cycle_stage(cycle_timing, "wapr_batch")
+                    batch_started = time.perf_counter()
                     batch = self.batch_infer({"observation_id": observation_id, "object_id": object_id}, client)
+                    PoseBridge._record_cycle_stage_time(cycle_timing, "batch_infer_ms", batch_started)
+                    batch_timings = batch.get("timings") or {}
+                    cycle_timing["batch_instance_count"] = int(batch.get("instance_count", len(valid_instances)))
+                    for source, target in (("round_trip_ms", "wapr_round_trip_ms"),
+                                           ("registration_ms", "wapr_registration_ms"),
+                                           ("local_suction_screening_ms", "local_suction_screening_ms"),
+                                           ("bridge_postprocess_ms", "bridge_postprocess_ms")):
+                        value = batch_timings.get(source)
+                        if isinstance(value, (int, float)) and math.isfinite(value):
+                            cycle_timing["batch_timings_ms"][target] = round(float(value), 2)
                     self.emit(client, request_id, {**batch, "run_id": run["run_id"], "cycle": cycle})
                     observation = self.store.get(observation_id)
+                    PoseBridge._start_cycle_stage(cycle_timing, "candidate_filter")
+                    filter_started = time.perf_counter()
                     eligible, cooled_count = cooldown.filter_batch(
                         batch.get("results", []), observation.get("T_base_camera"), cycle)
                     candidate_action = no_candidate_action(batch.get("results", []), cooled_count) if not eligible else "pick"
+                    PoseBridge._record_cycle_stage_time(cycle_timing, "candidate_filter_ms", filter_started)
+                    cycle_timing["eligible_candidate_count"] = len(eligible)
+                    cycle_timing["cooled_candidate_count"] = cooled_count
+                    cycle_timing["candidate_action"] = candidate_action
                     if candidate_action == "unavailable":
                         raise CandidateCheckUnavailable(
                             f"吸取检查/配置不可用，未触发柔振；{batch_rejection_summary(batch.get('results', []))}")
@@ -543,6 +579,10 @@ class PoseBridge(Node):
                     )
                     if consecutive_service_failures >= self.continuous_config["maximum_consecutive_service_failures"]:
                         raise ValueError(f"连续视觉/采集失败达到上限：{type(exc).__name__}: {exc}") from exc
+                    cycle_timing["error_type"] = type(exc).__name__
+                    cycle_timing["error"] = str(exc)[:512]
+                    PoseBridge._finish_continuous_cycle_timing(self, cycle_timing, "retry")
+                    cycle_timing = None
                     self.continuous_stop.wait(self.continuous_config["service_retry_wait_sec"])
                     continue
 
@@ -555,20 +595,31 @@ class PoseBridge(Node):
                     self._continuous_update(run, stage="no_candidate", candidate_reason=candidate_action, message=message)
                     agitation = self.continuous_config.get("agitation", {})
                     if candidate_action == "agitate" and agitation.get("enabled") is True:
+                        PoseBridge._start_cycle_stage(cycle_timing, "agitation")
+                        agitation_started = time.perf_counter()
                         if self.agitate_continuous(run):
                             cooldown = MissedTargetCooldown(
                                 cycles=self.continuous_config["miss_cooldown_cycles"],
                                 distance_m=self.continuous_config["miss_cooldown_distance_m"],
                             )
+                        PoseBridge._record_cycle_stage_time(cycle_timing, "agitation_ms", agitation_started)
+                        PoseBridge._finish_continuous_cycle_timing(self, cycle_timing, "no_candidate")
+                        cycle_timing = None
                         continue
+                    PoseBridge._finish_continuous_cycle_timing(self, cycle_timing, "no_candidate")
+                    cycle_timing = None
                     self.continuous_stop.wait(self.continuous_config["empty_scene_wait_sec"])
                     continue
 
                 run["consecutive_agitations"] = 0
+                PoseBridge._start_cycle_stage(cycle_timing, "select_target")
+                selection_started = time.perf_counter()
                 selected = select_highest_suction_candidate(eligible)
                 instance_id = selected["instance_id"]
                 grasp_id = selected["suction_grasp_id"]
                 run["target_instance_id"] = instance_id
+                cycle_timing["target_instance_id"] = instance_id
+                cycle_timing["target_grasp_id"] = grasp_id
                 screening_note = (f"；screening={selected['screening_status']}（诊断信息）"
                                   if selected.get("screening_status") != "pass_screening" else "")
                 contact_z_mm = selected["suction_contact_z_base_m"] * 1000.0
@@ -577,37 +628,58 @@ class PoseBridge(Node):
                                                  f"{instance_id} / 吸取位 {grasp_id}"
                                                  f"{screening_note}"))
                 if self.continuous_stop.is_set():
+                    PoseBridge._finish_continuous_cycle_timing(self, cycle_timing, "stopped")
+                    cycle_timing = None
                     break
                 pose_result = self.select_batch_result(
                     {"observation_id": observation_id, "instance_id": instance_id}, client)
                 self.emit(client, request_id, {**pose_result, "run_id": run["run_id"], "cycle": cycle})
                 self._continuous_update(run, stage="prepare", message=f"第 {cycle} 轮：移动到吸取准备位")
+                PoseBridge._record_cycle_stage_time(cycle_timing, "select_target_ms", selection_started)
 
                 def feedback(event, current_cycle=cycle):
                     self.emit(client, request_id, {**event, "run_id": run["run_id"], "cycle": current_cycle})
 
+                PoseBridge._start_cycle_stage(cycle_timing, "prepare")
+                prepare_started = time.perf_counter()
                 prepared = self.motion.prepare({
                     "client_id": client, "observation_id": observation_id,
                     "result_id": pose_result["result_id"], "grasp_id": grasp_id,
                 }, feedback, automatic=True)
+                PoseBridge._record_cycle_stage_time(cycle_timing, "prepare_ms", prepare_started)
                 session_id = prepared["session_id"]
                 self._continuous_update(run, stage="suction", message=f"第 {cycle} 轮：接近、吸取、提升并验证真空")
+                PoseBridge._start_cycle_stage(cycle_timing, "auto_suction")
+                auto_suction_started = time.perf_counter()
                 result = self.motion.auto_suction({"client_id": client, "session_id": session_id}, feedback)
+                PoseBridge._record_cycle_stage_time(cycle_timing, "auto_suction_ms", auto_suction_started)
+                motion_timing_snapshot = getattr(self.motion, "automatic_timing_snapshot", lambda: {})()
+                for key, value in motion_timing_snapshot.items():
+                    if isinstance(value, (int, float)) and math.isfinite(value):
+                        cycle_timing["motion_timings_ms"][key] = round(float(value), 2)
                 if result.get("state") == "completed":
                     run["success_count"] += 1
+                    cycle_timing["outcome"] = "placed"
                     self._continuous_update(run, stage="close_cycle", message=f"第 {cycle} 轮：已放置并回初始位，关闭运动会话")
                 elif result.get("state") == "missed":
                     run["miss_count"] += 1
+                    cycle_timing["outcome"] = "missed"
                     cooldown.add(np.asarray(selected["T_base_object"], dtype=np.float64)[:3, 3], cycle)
                     self._continuous_update(run, stage="close_cycle",
                                             message=(f"第 {cycle} 轮：未吸住，已回初始位；该目标冷却 "
                                                      f"{cooldown.cycles} 轮"))
                 else:
                     raise ValueError(f"automatic suction ended in unexpected state: {result.get('state')}")
+                PoseBridge._start_cycle_stage(cycle_timing, "close_session")
+                close_started = time.perf_counter()
                 closed = self.motion.close_completed(client, session_id)
+                PoseBridge._record_cycle_stage_time(cycle_timing, "close_session_ms", close_started)
                 feedback(closed)
                 self._continuous_update(run, stage="cycle_complete",
                                         message=f"第 {cycle} 轮完成；准备开始下一轮")
+                PoseBridge._finish_continuous_cycle_timing(
+                    self, cycle_timing, "success" if cycle_timing["outcome"] == "placed" else "miss")
+                cycle_timing = None
                 self.continuous_stop.wait(.2)
         except Exception as exc:
             failed_stage = run.get("stage", "")
@@ -615,6 +687,15 @@ class PoseBridge(Node):
             error_type = type(exc).__name__
             fault = f"{error_type}: {exc}"
             motion = self.motion.status()
+            if cycle_timing is not None:
+                cycle_timing["error_type"] = error_type
+                cycle_timing["error"] = str(exc)[:512]
+                snapshot = getattr(self.motion, "automatic_timing_snapshot", lambda: {})()
+                for key, value in snapshot.items():
+                    if isinstance(value, (int, float)) and math.isfinite(value):
+                        cycle_timing["motion_timings_ms"][key] = round(float(value), 2)
+                PoseBridge._finish_continuous_cycle_timing(self, cycle_timing, "fault")
+                cycle_timing = None
             cancel_reason = motion.get("cancel_reason")
             if cancel_reason and cancel_reason not in fault:
                 fault = f"{fault}; motion cancel reason: {cancel_reason}"
@@ -983,23 +1064,24 @@ class PoseBridge(Node):
             raise ValueError(f"{service} response model identity mismatch")
         return response, elapsed_ms
 
-    def _record_vision_timing(self, record):
-        self.vision_log.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-        os.chmod(self.vision_log.parent, 0o755)
+    @staticmethod
+    def _record_timing_jsonl(path, lock, record):
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        os.chmod(path.parent, 0o755)
         payload = json.dumps({"timestamp_utc": datetime.now(timezone.utc).isoformat(), **record},
                              separators=(",", ":"), allow_nan=False) + "\n"
-        with self.vision_log_lock:
+        with lock:
             encoded = payload.encode("utf-8")
-            if self.vision_log.exists() and self.vision_log.stat().st_size + len(encoded) > VISION_LOG_MAX_BYTES:
+            if path.exists() and path.stat().st_size + len(encoded) > VISION_LOG_MAX_BYTES:
                 for index in range(VISION_LOG_BACKUPS - 1, 0, -1):
-                    source = self.vision_log.with_name(f"{self.vision_log.name}.{index}")
+                    source = path.with_name(f"{path.name}.{index}")
                     if source.exists():
-                        destination = self.vision_log.with_name(f"{self.vision_log.name}.{index + 1}")
+                        destination = path.with_name(f"{path.name}.{index + 1}")
                         source.replace(destination)
                         os.chmod(destination, 0o644)
-                self.vision_log.replace(self.vision_log.with_name(f"{self.vision_log.name}.1"))
-                os.chmod(self.vision_log.with_name(f"{self.vision_log.name}.1"), 0o644)
-            descriptor = os.open(self.vision_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+                path.replace(path.with_name(f"{path.name}.1"))
+                os.chmod(path.with_name(f"{path.name}.1"), 0o644)
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
             try:
                 os.fchmod(descriptor, 0o644)
                 remaining = memoryview(encoded)
@@ -1008,13 +1090,65 @@ class PoseBridge(Node):
             finally:
                 os.close(descriptor)
 
+    def _record_vision_timing(self, record):
+        PoseBridge._record_timing_jsonl(self.vision_log, self.vision_log_lock, record)
+
+    def _record_continuous_cycle_timing(self, record):
+        PoseBridge._record_timing_jsonl(self.continuous_cycle_log, self.continuous_cycle_log_lock, record)
+
     def _persist_vision_timing(self, record):
         try:
             self._record_vision_timing(record)
         except (OSError, TypeError, ValueError) as exc:
             self.get_logger().warning(f"could not append pose6d vision timing log: {exc}")
 
-    def segment(self, command, client, run_id=None):
+    def _persist_continuous_cycle_timing(self, record):
+        if not hasattr(self, "continuous_cycle_log") or not hasattr(self, "continuous_cycle_log_lock"):
+            return
+        try:
+            PoseBridge._record_timing_jsonl(self.continuous_cycle_log,
+                                            self.continuous_cycle_log_lock, record)
+        except (OSError, TypeError, ValueError) as exc:
+            self.get_logger().warning(f"could not append pose6d continuous cycle timing log: {exc}")
+
+    @staticmethod
+    def _start_continuous_cycle_timing(run, cycle, object_id):
+        now = time.perf_counter()
+        return {
+            "type": "pose6d_continuous_cycle_timing",
+            "started_at_utc": datetime.now(timezone.utc).isoformat(),
+            "run_id": run["run_id"], "request_id": run["request_id"],
+            "cycle": cycle, "object_id": object_id, "status": "running",
+            "stage": "capture", "timings_ms": {}, "vision_timings_ms": {},
+            "batch_timings_ms": {}, "motion_timings_ms": {},
+            "_started_perf": now, "_stage_started_perf": now,
+        }
+
+    @staticmethod
+    def _start_cycle_stage(record, stage):
+        record["stage"] = stage
+        record["_stage_started_perf"] = time.perf_counter()
+
+    @staticmethod
+    def _record_cycle_stage_time(record, name, started):
+        record["timings_ms"][name] = round((time.perf_counter() - started) * 1000.0, 2)
+
+    def _finish_continuous_cycle_timing(self, record, status):
+        now = time.perf_counter()
+        current_stage = record.get("stage", "")
+        record["last_stage"] = current_stage
+        stage_key = f"{current_stage}_ms" if current_stage else ""
+        if stage_key and stage_key not in record["timings_ms"]:
+            record["timings_ms"][stage_key] = round(
+                (now - record.get("_stage_started_perf", now)) * 1000.0, 2)
+        record["status"] = status
+        record["elapsed_ms"] = round((now - record["_started_perf"]) * 1000.0, 2)
+        record["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
+        record.pop("_started_perf", None)
+        record.pop("_stage_started_perf", None)
+        PoseBridge._persist_continuous_cycle_timing(self, record)
+
+    def segment(self, command, client, run_id=None, cycle=None):
         oid = command.get("observation_id")
         obs = self.store.get(oid)
         height, width = obs["rgb"].shape[:2]
@@ -1030,6 +1164,7 @@ class PoseBridge(Node):
         record = {
             "observation_id": oid,
             "request_id": command.get("request_id"),
+            **({"run_id": run_id, "cycle": cycle} if run_id is not None and cycle is not None else {}),
             "image_size": [width, height],
             "mask_source": "sam2",
             "yolo_model_sha256": self.settings["yolo_model_sha256"],
@@ -1484,14 +1619,17 @@ class PoseBridge(Node):
         if result.get("type") != "batch_result":
             raise ValueError(result.get("message", "backend batch inference failed"))
 
-        timings = result.get("timings", {})
+        timings = dict(result.get("timings") or {})
         timings["round_trip_ms"] = round_trip_ms
         timings["instance_count"] = instance_count
+        postprocess_started = time.perf_counter()
 
         reliability = self.settings.get("wapr_reliability", {})
         threshold = getattr(self, "wapr_minimum_within_group",
                             reliability.get("minimum_within_group", 10.0))
+        classification_started = time.perf_counter()
         classified_items = classify_wapr_results(result.get("results", []), threshold)
+        timings["classification_ms"] = round((time.perf_counter() - classification_started) * 1000.0, 2)
         # Fetch live controller soft limits only when at least one pose survives
         # the first gate. IK must not fall back to offline SDK default limits.
         annotation = model_entry.get("annotation") if isinstance(model_entry, dict) else getattr(self, "annotation", None)
@@ -1504,6 +1642,7 @@ class PoseBridge(Node):
                       and self.motion_config.get("enabled") is True
                       and any(item.get("status") == "ok" and item.get("pose_reliable") is True
                               for item in classified_items))
+        suction_screening_started = time.perf_counter()
         if may_screen:
             try:
                 if joint_reference is None:
@@ -1607,11 +1746,14 @@ class PoseBridge(Node):
                 entry["suction_ready"] = False
                 entry["selection_status"] = "failed"
             results_out.append(entry)
+        timings["local_suction_screening_ms"] = round(
+            (time.perf_counter() - suction_screening_started) * 1000.0, 2)
         result["results"] = results_out
         self.store.accept_batch_result(generation, request, result)
         for item in results_out:
             item.pop("pose_camera_object", None)
             item.pop("_screened_grasps", None)
+        timings["bridge_postprocess_ms"] = round((time.perf_counter() - postprocess_started) * 1000.0, 2)
         return {"type": "pose6d_batch_result", "observation_id": oid,
                 "object_id": object_id, "instance_count": instance_count,
                 "results": results_out, "timings": timings}

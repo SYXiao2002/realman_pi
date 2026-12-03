@@ -725,6 +725,12 @@ def test_automatic_suction_uses_configured_points_speeds_and_returns_after_relea
 
     complete = controller.auto_suction({"client_id": "client", "session_id": prepared["session_id"]}, feedback)
     assert complete["state"] == "completed"
+    automatic_timings = controller.automatic_timing_snapshot()
+    assert set(automatic_timings) == {
+        "vacuum_enable_ms", "approach_contact_ms", "lift_home_place_ms",
+        "vacuum_disable_ms", "return_home_ms",
+    }
+    assert all(value >= 0 for value in automatic_timings.values())
     assert complete["confirmed_mm"] is None and complete["auto_suction_ready"] is False
     assert port.commands == ["movej_p", "movel", "movel", "movel", "movej", "movej", "movej"]
     assert port.velocities == [10, 20, 5, 10, 11, 12, 13]

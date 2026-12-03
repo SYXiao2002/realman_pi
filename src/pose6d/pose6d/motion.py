@@ -212,6 +212,13 @@ class MotionController:
                     "cancel_reason": self.cancel_reason,
                     "message": self.reason}
 
+    def automatic_timing_snapshot(self):
+        """Return completed automatic-suction phase durations for the active session."""
+        with self.lock:
+            if self.session is None:
+                return {}
+            return dict(self.session.get("automatic_timings_ms") or {})
+
     def prepare(self, command, feedback, *, automatic=False):
         if not self.inflight.acquire(False):
             raise ValueError("motion busy; commands are not queued")
@@ -266,7 +273,7 @@ class MotionController:
                 self.session = {"id": uuid.uuid4().hex, "owner": owner, "jog": jog, "token": "",
                                 "observation": obs, "grasp_id": grasp["grasp_id"],
                                 "grasp": grasp,
-                                "context": frozen_context}
+                                "context": frozen_context, "automatic_timings_ms": {}}
                 created_id = self.session["id"]
                 self.reason = "acquiring arm task lease"
             feedback(self.status())
@@ -329,10 +336,19 @@ class MotionController:
             raise ValueError("motion busy; commands are not queued")
         session_id = None
         uncertain = False
+        automatic_timings = {}
+
+        def record_phase(name, started):
+            automatic_timings[name] = round((time.perf_counter() - started) * 1000.0, 2)
+            with self.lock:
+                if self.session is not None and self.session["id"] == session_id:
+                    self.session["automatic_timings_ms"] = dict(automatic_timings)
+
         try:
             with self.lock:
                 session = self._owned(command["client_id"], command["session_id"])
                 session_id = session["id"]
+                session["automatic_timings_ms"] = {}
                 jog = session["jog"]
                 if jog.state != "ready" or not math.isclose(
                         jog.confirmed_m, self.config["prepare_distance_m"], rel_tol=0, abs_tol=1e-9):
@@ -348,35 +364,50 @@ class MotionController:
             uncertain = True
             self.reason = "正在开启吸盘，确认工具端 24 V"
             feedback(self.status())
-            self._auto_tool_power(session_id, True, feedback)
+            phase_started = time.perf_counter()
+            try:
+                self._auto_tool_power(session_id, True, feedback)
+            finally:
+                record_phase("vacuum_enable_ms", phase_started)
             self.reason = "连接 MOVEL 经过第二准备位，减速到吸取接触位"
             feedback(self.status())
-            self._guard()
-            session = self.session
-            self.port.check_path(actual, approach_target, session, self._guard)
-            self.port.check_path(approach_target, contact_target, session, self._guard)
-            self._guard()
-            actual = self.port.execute_approach_contact_trajectory(
-                approach_target, contact_target, session["token"], self.cancel, feedback,
-                approach_velocity_percent=self.config["approach_velocity_percent"],
-                approach_blend_radius_percent=self.config.get("approach_blend_radius_percent", 100),
-                contact_velocity_percent=self.config["contact_velocity_percent"],
-            )
-            self._guard()
-            jog.finish_blended_auto_approach(actual)
+            phase_started = time.perf_counter()
+            try:
+                self._guard()
+                session = self.session
+                self.port.check_path(actual, approach_target, session, self._guard)
+                self.port.check_path(approach_target, contact_target, session, self._guard)
+                self._guard()
+                actual = self.port.execute_approach_contact_trajectory(
+                    approach_target, contact_target, session["token"], self.cancel, feedback,
+                    approach_velocity_percent=self.config["approach_velocity_percent"],
+                    approach_blend_radius_percent=self.config.get("approach_blend_radius_percent", 100),
+                    contact_velocity_percent=self.config["contact_velocity_percent"],
+                )
+                self._guard()
+                jog.finish_blended_auto_approach(actual)
+            finally:
+                record_phase("approach_contact_ms", phase_started)
 
-            target = jog.begin_lift(actual, self.config["lift_height_m"])
-            configured_home = self.config.get("home_joint_degrees")
-            home_joints = (self.port.initial_joints() if configured_home is None else
-                           np.asarray(configured_home, dtype=float).copy())
-            home_pose = self.port.forward_kinematics(home_joints)
-            place_joints = np.asarray(self.config["place_joint_degrees"], dtype=float)
-            place_pose = self.port.forward_kinematics(place_joints)
-            jog.begin_blended_transfer(home_pose, place_pose)
-            self.reason = "提升过程中监测真空；确认后连接 home→place，未吸住则到 home 停稳"
-            feedback(self.status())
-            holding, actual = self._execute_lift_home_place_stream(
-                actual, target, home_joints, place_joints, feedback)
+            phase_started = time.perf_counter()
+            try:
+                target = jog.begin_lift(actual, self.config["lift_height_m"])
+                configured_home = self.config.get("home_joint_degrees")
+                home_joints = (self.port.initial_joints() if configured_home is None else
+                               np.asarray(configured_home, dtype=float).copy())
+                home_pose = self.port.forward_kinematics(home_joints)
+                place_joints = np.asarray(self.config["place_joint_degrees"], dtype=float)
+                place_pose = self.port.forward_kinematics(place_joints)
+                jog.begin_blended_transfer(home_pose, place_pose)
+                transfer_route = ("home→via→place" if self.config.get(
+                    "home_place_via_joint_degrees") is not None else "home→place")
+                self.reason = (f"提升过程中监测真空；确认吸住后连接 {transfer_route}，"
+                               "未吸住则只回 home 停稳")
+                feedback(self.status())
+                holding, actual = self._execute_lift_home_place_stream(
+                    actual, target, home_joints, place_joints, feedback)
+            finally:
+                record_phase("lift_home_place_ms", phase_started)
             if holding is True:
                 jog.finish_place(actual)
                 self.reason = "已到达放置位，正在关闭吸盘，确认工具端 0 V"
@@ -386,16 +417,24 @@ class MotionController:
                     raise ValueError("提升后真空状态仍未知；已回 home，保持吸盘开启")
                 self.reason = "未吸住，已回 home，正在关闭吸盘，确认工具端 0 V"
             feedback(self.status())
-            self._auto_tool_power(session_id, False, feedback)
+            phase_started = time.perf_counter()
+            try:
+                self._auto_tool_power(session_id, False, feedback)
+            finally:
+                record_phase("vacuum_disable_ms", phase_started)
             if holding:
-                actual = self.port.current()
-                jog.begin_return_after_place(actual)
-                self.reason = "吸盘已关闭（0 V），正在 MOVEJ 返回初始姿态"
-                feedback(self.status())
-                actual = self._execute(actual, home_joints, feedback, command="movej",
-                                       velocity_percent=self.config["return_velocity_percent"],
-                                       check_path=False, finish=False)
-                jog.finish_return_after_place(actual)
+                phase_started = time.perf_counter()
+                try:
+                    actual = self.port.current()
+                    jog.begin_return_after_place(actual)
+                    self.reason = "吸盘已关闭（0 V），正在 MOVEJ 返回初始姿态"
+                    feedback(self.status())
+                    actual = self._execute(actual, home_joints, feedback, command="movej",
+                                           velocity_percent=self.config["return_velocity_percent"],
+                                           check_path=False, finish=False)
+                    jog.finish_return_after_place(actual)
+                finally:
+                    record_phase("return_home_ms", phase_started)
             else:
                 jog.finish_missed_pick()
             self.reason = ("自动运动完成；物体已放置、吸盘已关闭（0 V），已回到初始姿态" if holding else

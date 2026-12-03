@@ -102,6 +102,18 @@ def test_vision_timing_log_is_host_readable(tmp_path):
     assert json.loads(bridge.vision_log.read_text())["status"] == "ok"
 
 
+def test_continuous_cycle_timing_log_is_host_readable(tmp_path):
+    bridge = SimpleNamespace(continuous_cycle_log=tmp_path / "pose6d_vision" / "continuous_cycles.jsonl",
+                             continuous_cycle_log_lock=threading.Lock())
+    PoseBridge._record_continuous_cycle_timing(
+        bridge, {"run_id": "run", "cycle": 3, "elapsed_ms": 1234.5, "status": "success"})
+    assert stat.S_IMODE(bridge.continuous_cycle_log.parent.stat().st_mode) == 0o755
+    assert stat.S_IMODE(bridge.continuous_cycle_log.stat().st_mode) == 0o644
+    row = json.loads(bridge.continuous_cycle_log.read_text())
+    assert row["run_id"] == "run" and row["cycle"] == 3
+    assert row["elapsed_ms"] == pytest.approx(1234.5) and row["status"] == "success"
+
+
 def observation():
     store = ObservationStore()
     oid = store.freeze(rgb=np.zeros((8, 8, 3), dtype=np.uint8),
@@ -392,6 +404,10 @@ def test_batch_infer_gates_reliability_before_screening_and_keeps_unknown_collis
     assert second["suction_ready"] is False
     assert second["selection_status"] == "deprecated"
     assert screened == ["called"]
+    assert result["timings"]["round_trip_ms"] >= 0
+    assert result["timings"]["classification_ms"] >= 0
+    assert result["timings"]["local_suction_screening_ms"] >= 0
+    assert result["timings"]["bridge_postprocess_ms"] >= 0
 
     screening_status["value"] = "insufficient_evidence"
     warning_result = PoseBridge.batch_infer(bridge, {"observation_id": oid, "object_id": "eu_plug"})
