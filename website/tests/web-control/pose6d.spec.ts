@@ -588,6 +588,9 @@ test("reviewed suction motion sends only signed steps and displays confirmed dis
       T_camera_prepare_tcp: [[1, 0, 0, .01], [0, 1, 0, .02], [0, 0, 1, .16], [0, 0, 0, 1]] }],
     screening: { status: "pass_screening", metrics: {} }, motion_ready: true, motion_reason: "运动参数已配置",
     motion_waypoints: { prepare_distance_mm: 40, second_prepare_distance_mm: 5, contact_offset_mm: 5, lift_height_mm: 50,
+      home_place_blend_radius_percent: 80,
+      home_place_via_joint_degrees: [.786, -2.05, 86.885, -6.722, 26.397, 10.13],
+      home_place_via_blend_radius_percent: 100,
       home_joint_degrees: [9.76, 11.964, 106.229, -1.437, 54.787, 10.141],
       place_joint_degrees: [95.045, 11.965, 106.228, -1.437, 54.787, 10.14] } });
   await expect(page.locator("#auto-path")).toContainText("40 → 5 → -5 mm");
@@ -649,9 +652,9 @@ test("reviewed suction motion sends only signed steps and displays confirmed dis
   await expect(page.locator("#distance")).toHaveValue("-10.0");
   await page.evaluate(() => (window as any).poseSocket.emit({ type: "pose6d_motion", session_id: "session-2",
     state: "ready", busy: false, confirmed_mm: 40, auto_suction_ready: true, lease_retained: true }));
-  await expect(page.locator("#auto-vacuum")).toContainText("确认吸住则回初始姿态、放置、关吸盘并回初始姿态");
-  await expect(page.locator("#auto-vacuum")).toContainText("明确未吸住则关吸盘、回初始姿态");
-  await expect(page.locator("#auto-path")).toContainText("MOVEJ 回初始姿态（YAML） → 确认到位 → MOVEJ 放置");
+  await expect(page.locator("#auto-vacuum")).toContainText("确认吸住则连续经初始姿态到放置位并停稳");
+  await expect(page.locator("#auto-vacuum")).toContainText("未吸住则到初始姿态停稳后关闭吸盘");
+  await expect(page.locator("#auto-path")).toContainText("MOVEJ 经初始姿态（blend 80%） → 中间 MOVEJ [0.786, -2.050, 86.885, -6.722, 26.397, 10.130]°（blend 100%） → 放置位并停稳");
   await expect(page.locator("#auto-path")).toContainText("关闭吸盘 → MOVEJ 回初始姿态");
   await expect(page.locator("#auto-path")).toContainText("初始关节角 [9.760, 11.964, 106.229, -1.437, 54.787, 10.141]°");
   await expect(page.locator("#auto-path")).toContainText("关节角 [95.045, 11.965, 106.228, -1.437, 54.787, 10.140]°");

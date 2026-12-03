@@ -756,7 +756,14 @@ function connect() {
       const approachBlendPercent = Number(waypoints.approach_blend_radius_percent ?? 100);
       const liftBlendPercent = Number(waypoints.lift_home_blend_radius_percent ?? 0);
       const homeBlendPercent = Number(waypoints.home_place_blend_radius_percent ?? 0);
-      el("auto-path").textContent = `自动路径：${prepareDistanceMm.toFixed(0)} → ${secondPrepareDistanceMm.toFixed(0)} mm（blend ${approachBlendPercent}%）→ ${(-contactOffsetMm).toFixed(0)} mm 接触并停稳；BASE +Z 提升 ${liftHeightMm.toFixed(0)} mm（实测至少 ${minimumLiftMm.toFixed(0)} mm，blend ${liftBlendPercent}%）；${homeDescription}提升中确认吸住后 MOVEJ 经初始姿态（blend ${homeBlendPercent}%）到放置位并停稳，关节角 ${placeJointDegrees.length ? `[${placeJointDegrees.map(value => value.toFixed(3)).join(", ")}]°` : "未配置"} → 关闭吸盘 → MOVEJ 回初始姿态；未吸住则到初始姿态后关闭吸盘`;
+      const configuredVia = waypoints.home_place_via_joint_degrees;
+      const viaJoints = Array.isArray(configuredVia) && configuredVia.length === 6
+        && configuredVia.every(Number.isFinite) ? configuredVia as number[] : [];
+      const viaBlendPercent = Number(waypoints.home_place_via_blend_radius_percent ?? homeBlendPercent);
+      const viaDescription = viaJoints.length
+        ? ` → 中间 MOVEJ [${viaJoints.map(value => value.toFixed(3)).join(", ")}]°（blend ${viaBlendPercent}%）`
+        : "";
+      el("auto-path").textContent = `自动路径：${prepareDistanceMm.toFixed(0)} → ${secondPrepareDistanceMm.toFixed(0)} → ${(-contactOffsetMm).toFixed(0)} mm（接近 blend ${approachBlendPercent}%）并停稳；BASE +Z 提升 ${liftHeightMm.toFixed(0)} mm（实测至少 ${minimumLiftMm.toFixed(0)} mm，blend ${liftBlendPercent}%）；${homeDescription}提升中确认吸住后 MOVEJ 经初始姿态（blend ${homeBlendPercent}%）${viaDescription} → 放置位并停稳，关节角 ${placeJointDegrees.length ? `[${placeJointDegrees.map(value => value.toFixed(3)).join(", ")}]°` : "未配置"} → 关闭吸盘 → MOVEJ 回初始姿态；未吸住则到初始姿态后关闭吸盘`;
       draw(msg); resultId = msg.result_id; motionReady = msg.motion_ready; motionState = "review";
       const cupMm = Number(msg.suction?.cup_diameter_m ?? .01) * 1000;
       el("cup-info").textContent = `吸盘实物直径 ${cupMm.toFixed(1)} mm，细线圈表示人工标注接触区域。`;
