@@ -1,0 +1,9 @@
+# Run the configured material replenishment sequence.
+bool start
+---
+bool success
+string message
+---
+string stage
+float32 wait_remaining_sec
+string detail

@@ -16,6 +16,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/ExecuteMotion.action"
   "action/PlanGrasp.action"
   "action/ExecuteTrajectory.action"
+  "action/MaterialReplenish.action"
   "srv/SelectFrame.srv"
   "srv/VerifyCoordinates.srv"
   "srv/GetCurrentPose.srv"
