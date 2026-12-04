@@ -96,7 +96,7 @@ motion:
     rpy_rad: [0, 0, 0]       # same axes; R = Rz(yaw) Ry(pitch) Rx(roll)
   min_distance_m: -0.01    # allow only 5 mm past the estimated surface
   max_distance_m: 0.1       # includes the configured preparation position
-  contact_offset_m: 0.005   # automatic suction advances 5 mm into the estimated surface
+  contact_offset_m: 0.007   # automatic suction advances 5 mm into the estimated surface
   max_step_m: 0.001
   velocity_percent: 10
   prepare_distance_m: 0.04
@@ -113,7 +113,7 @@ motion:
   lift_home_blend_radius_percent: 100
   # Transit/placement bypass grasp workspace bounds.
   # place_joint_degrees: [95.045, 11.965, 106.228, -1.437, 54.787, 10.14]
-  place_joint_degrees: [2.649,38.832,52.131,-1.443,11.445,10.139]
+  place_joint_degrees: [2.022,28.795,67.866,-1.38,-1.764,10.134]
   # Optional MOVEJ waypoint appended between home and place when vacuum confirms a hold.
   home_place_via_joint_degrees: [0.786, -2.05, 86.885, -6.722, 26.397, 10.13]
   home_place_via_blend_radius_percent: 100
