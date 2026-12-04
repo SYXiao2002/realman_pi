@@ -77,7 +77,7 @@ suction_collision:
   start_distance_m: 0.01
   end_distance_m: 0.100
   depth_tolerance_m: 0.002   # visibility tolerance; does not enlarge the cylinder
-  minimum_cluster_pixels: 3 # adjacent full-resolution pixels suppress isolated noise
+  minimum_cluster_pixels: 12 # adjacent full-resolution pixels suppress isolated noise
   minimum_observed_fraction: 0.8 # missing/occluded corridor => unknown display status
   maximum_roi_pixels: 100000     # cap processing cost for near-camera/huge projections
 
