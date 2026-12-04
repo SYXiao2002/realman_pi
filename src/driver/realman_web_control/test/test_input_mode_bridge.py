@@ -156,7 +156,7 @@ def test_already_active_keyboard_request_transfers_lease_without_new_state(bridg
         controller.keyboard_snapshot("browser-a")
 
 
-@pytest.mark.parametrize("kind", ["execute_motion", "execute_trajectory", "start_cartesian_velocity"])
+@pytest.mark.parametrize("kind", ["execute_motion", "execute_trajectory", "start_cartesian_velocity", "material_replenish"])
 @pytest.mark.parametrize("state_first", [False, True])
 def test_motion_waits_for_accepted_request_and_matching_active_state_once(bridge, kind, state_first):
     controller, _ = bridge

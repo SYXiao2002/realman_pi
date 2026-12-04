@@ -10,7 +10,7 @@ from typing import Any
 
 ARMS = frozenset({"l", "m", "r"})
 ACTION_NAMES = frozenset(
-    {"execute_motion", "execute_trajectory", "cartesian_velocity"}
+    {"execute_motion", "execute_trajectory", "cartesian_velocity", "material_replenish"}
 )
 MAX_REQUEST_ID_LENGTH = 96
 # Sanity cap only; gripper_manager enforces the real per-gripper travel.
@@ -496,7 +496,7 @@ def _parse_cancel_action(message: dict[str, Any], arm: str) -> dict[str, Any]:
     if action not in ACTION_NAMES:
         raise ProtocolError(
             "invalid_action",
-            "action must be execute_motion, execute_trajectory, or cartesian_velocity",
+            "unknown action",
         )
     return {
         "type": "cancel_action",
@@ -504,6 +504,12 @@ def _parse_cancel_action(message: dict[str, Any], arm: str) -> dict[str, Any]:
         "arm": arm,
         "action": action,
     }
+
+
+def _parse_material_replenish(message: dict[str, Any]) -> dict[str, Any]:
+    if set(message) != {"type", "request_id"}:
+        raise ProtocolError("invalid_field", "unexpected material replenish command fields", _request_id(message))
+    return {"type": "material_replenish", "request_id": _request_id(message), "arm": "r"}
 
 
 def _parse_software_stop(message: dict[str, Any], arm: str) -> dict[str, Any]:
@@ -633,6 +639,7 @@ _ARMLESS_PARSERS = {
     "flexible_feeder_status": _parse_flexible_feeder,
     "flexible_feeder_trigger": _parse_flexible_feeder,
     "plan_grasp": _parse_plan_grasp,
+    "material_replenish": _parse_material_replenish,
     "pose6d_capture": _parse_pose6d,
     "pose6d_continuous_start": _parse_pose6d,
     "pose6d_continuous_stop": _parse_pose6d,

@@ -25,7 +25,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
-from realman_msgs.action import CartesianVelocity, ExecuteMotion, ExecuteTrajectory, PlanGrasp
+from realman_msgs.action import CartesianVelocity, ExecuteMotion, ExecuteTrajectory, MaterialReplenish, PlanGrasp
 from realman_msgs.msg import CartesianVelocityState, InputModeState, MotionWaypoint
 from realman_msgs.srv import (
     CaptureCalibrationSample,
@@ -282,6 +282,9 @@ class WebControlNode(Node):
             )
             for arm in ARMS
         }
+        self._replenish_client = ActionClient(
+            self, MaterialReplenish, "/material_replenish", callback_group=self._callback_group,
+        )
         self._velocity_publishers = {
             arm: self.create_publisher(TwistStamped, f"/{arm}/cartesian_velocity/command", 1)
             for arm in ARMS
@@ -540,7 +543,10 @@ class WebControlNode(Node):
         elif message_type == "velocity_command":
             self._velocity_command(client_id, message)
         elif message_type == "cancel_action":
-            self._cancel_action(client_id, message["arm"], message["action"])
+            try:
+                self._cancel_action(client_id, message["arm"], message["action"])
+            except ProtocolError as error:
+                raise ProtocolError(error.code, error.message, message["request_id"]) from error
         elif message_type == "software_stop":
             self._software_stop(client_id, message)
         elif message_type == "recover_motion":
@@ -569,7 +575,8 @@ class WebControlNode(Node):
     def _dispatch_direct_motion(self, client_id: str, message: dict[str, Any]) -> None:
         handlers = {"execute_motion": self._execute_motion,
                     "execute_trajectory": self._execute_trajectory,
-                    "start_cartesian_velocity": self._start_velocity}
+                    "start_cartesian_velocity": self._start_velocity,
+                    "material_replenish": self._material_replenish}
         handlers[message["type"]](client_id, message)
 
     def _mode_services_ready(self) -> bool:
@@ -1880,6 +1887,9 @@ class WebControlNode(Node):
         for state in self._gripper_states.values():
             self._server.send_event({"type": "gripper_state", **state}, client_id)
         self._send_cached_vacuum_state(client_id)
+        for record in self._actions.values():
+            if record.action == "material_replenish":
+                self._server.send_event(action_event(record, "canceling" if record.cancel_requested else "accepted"), client_id)
         for arm in ARMS:
             state = self._coordinate_state.get(arm)
             if state is not None:
@@ -1896,6 +1906,18 @@ class WebControlNode(Node):
                 )
             self._send_joint_records(client_id, arm)
         self._send_tf_frames(client_id)
+
+    def _material_replenish(self, client_id: str, message: dict[str, Any]) -> None:
+        if not self._replenish_client.server_is_ready():
+            raise ProtocolError("action_unavailable", "/material_replenish is not available", message["request_id"])
+        record = self._reserve_action("r", "material_replenish", client_id, message["request_id"])
+        goal = MaterialReplenish.Goal()
+        goal.start = True
+        try:
+            self._send_goal(self._replenish_client, goal, record)
+        except Exception:
+            self._actions.pop((record.arm, record.action), None)
+            raise
 
     def _default_reference(self, arm: str) -> tuple[int, str]:
         state = self._coordinate_state.get(arm, {})

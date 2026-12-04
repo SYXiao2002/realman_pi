@@ -5,6 +5,16 @@ import pytest
 from realman_web_control.protocol import ProtocolError, parse_message
 
 
+def test_material_replenish_is_fixed_to_right_arm_and_cannot_override_configuration():
+    command = {"type": "material_replenish", "request_id": "refill-1"}
+    assert parse_message(json.dumps(command)) == {**command, "arm": "r"}
+    for field, value in (("arm", "l"), ("velocity_percent", 100), ("waypoints", [])):
+        with pytest.raises(ProtocolError, match="unexpected"):
+            parse_message(json.dumps({**command, field: value}))
+    cancel = {"type": "cancel_action", "request_id": "stop-1", "arm": "r", "action": "material_replenish"}
+    assert parse_message(json.dumps(cancel)) == cancel
+
+
 @pytest.mark.parametrize("operation", ["status", "trigger"])
 def test_flexible_feeder_has_no_browser_controlled_parameters(operation):
     from realman_web_control.protocol import reject_if_read_only

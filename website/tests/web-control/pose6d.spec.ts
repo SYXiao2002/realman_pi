@@ -23,6 +23,35 @@ async function completeSegment(page: any, observationId: string) {
   return request;
 }
 
+test("replenishment releases controls after submission error but retains ownership after accepted error", async ({ page }) => {
+  await page.goto("6d_pose.html");
+  await expect(page.locator("#replenish-start")).toBeEnabled();
+  await page.locator("#replenish-start").click();
+  const start = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
+  expect(start.type).toBe("material_replenish");
+  const emit = async (event: any) => page.evaluate(event => (window as any).poseSocket.emit(event), {
+    arm: "r", action: "material_replenish", request_id: start.request_id, ...event,
+  });
+  await emit({ type: "action_state", state: "submitting" });
+  await expect(page.locator("#replenish-start")).toBeDisabled();
+  await emit({ type: "action_state", state: "error", message: "提交失败" });
+  await expect(page.locator("#replenish-detail")).toHaveText("提交失败");
+  await expect(page.locator("#replenish-start")).toBeEnabled();
+  await expect(page.locator("#replenish-stop")).toBeDisabled();
+
+  await page.locator("#replenish-start").click();
+  const retry = await page.evaluate(() => (window as any).poseSocket.sent.at(-1));
+  await page.evaluate((request) => (window as any).poseSocket.emit({
+    type: "action_state", arm: "r", action: "material_replenish", request_id: request.request_id, state: "accepted",
+  }), retry);
+  await page.evaluate((request) => (window as any).poseSocket.emit({
+    type: "action_state", arm: "r", action: "material_replenish", request_id: request.request_id, state: "error", message: "结果未知",
+  }), retry);
+  await expect(page.locator("#replenish-start")).toBeDisabled();
+  await expect(page.locator("#replenish-stop")).toBeEnabled();
+  await expect(page.locator("#replenish-detail")).toHaveText("结果未知");
+});
+
 test("motion panel separates stopping motion from closing an idle session", async ({ page }) => {
   await page.goto("6d_pose.html");
   await expect(page.locator("#stop-motion")).toBeVisible();

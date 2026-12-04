@@ -19,6 +19,10 @@ const continuousPanel = document.createElement("section");
 continuousPanel.className = "pose-continuous";
 continuousPanel.innerHTML = `<div><strong>持续吸取</strong><span id="continuous-status" role="status">未运行</span></div><p id="continuous-detail">启动后自动采集、WAPR 批量解算并循环吸取；真空未建立时回初始位并短暂冷却该目标。</p><small id="continuous-counts">成功 0 · 未吸住 0 · 空周期 0</small>`;
 document.querySelector("#state")!.after(continuousPanel);
+const replenishPanel = document.createElement("section");
+replenishPanel.className = "pose-continuous";
+replenishPanel.innerHTML = `<div><strong>物料补充</strong><span id="replenish-status" role="status">未运行</span></div><p id="replenish-detail">右臂经配置的轨迹补料，等待物料落下后返回初始位。</p><div class="replenish-actions"><button id="replenish-start" class="button secondary" disabled>执行补料</button><button id="replenish-stop" class="button secondary" disabled>停止补料</button></div>`;
+continuousPanel.after(replenishPanel);
 document.querySelector("#auto-vacuum")!.textContent = "提升过程中连续读取真空开关；实测提升距离达标后追加 home 分支：确认吸住则连续经初始姿态到放置位并停稳，关闭吸盘后回初始姿态；未吸住则到初始姿态停稳后关闭吸盘；真空状态未知则到初始姿态并保持吸盘供电，等待人工处理。";
 const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 function explainSuctionRejection(item: Message): string[] {
@@ -296,6 +300,7 @@ let toolPowerSetPending = "", toolPowerSetRequested: boolean | null = null;
 let toolPowerStatusPending = "", toolPowerError = "";
 let continuousRunId = "", continuousStartRequest = "", continuousStatusRequest = "";
 let continuousStarting = false, continuousActive = false, continuousState = "idle";
+let replenishActive = false, replenishOwned = false, replenishStopping = false, replenishAccepted = false, replenishRequest = "", replenishStopRequest = "";
 let continuousCounts = { success: 0, miss: 0, empty: 0, cooled: 0, agitation: 0, target: "" };
 const state = (text: string, error = false) => { el("state").textContent = text; el("state").dataset.error = String(error); };
 function applyContinuousStatus(message: Message) {
@@ -496,10 +501,13 @@ function setToolPower(enabled: boolean) {
 }
 function update() {
   const online = !!socket && socket.readyState === WebSocket.OPEN;
-  const continuousLocked = continuousActive || continuousStarting;
+  const continuousLocked = continuousActive || continuousStarting || replenishActive;
   const continuousButton = el<HTMLButtonElement>("continuous-toggle");
   continuousButton.disabled = !online || continuousStarting || continuousState === "stopping"
-    || (!continuousActive && (!!pending || !!motionPending || !!motionSession));
+    || (!continuousActive && (!!pending || !!motionPending || !!motionSession || replenishActive));
+  el<HTMLButtonElement>("replenish-start").disabled = !online || replenishActive || continuousActive || continuousStarting
+    || !!pending || !!motionPending || !!motionSession || !!toolPowerSetPending;
+  el<HTMLButtonElement>("replenish-stop").disabled = !online || !replenishActive || !replenishOwned || replenishStopping;
   const power = el<HTMLInputElement>("tool-power");
   power.checked = toolPowerSetPending && toolPowerSetRequested !== null
     ? toolPowerSetRequested
@@ -610,10 +618,58 @@ function connect() {
   socket.onopen = () => {
     el("connection").textContent = "已连接"; requestToolPowerStatus(); requestContinuousStatus(); update();
   };
-  socket.onclose = () => { vacuumIndicators.disconnect(); window.clearTimeout(requestTimer); pending = ""; motionPending = ""; stopPending = ""; continuousStarting = false; continuousActive = false; continuousRunId = ""; toolPowerAvailable = false; toolPowerVoltage = null; toolPowerSetPending = ""; toolPowerSetRequested = null; toolPowerStatusPending = ""; toolPowerError = "连接中断，电源状态未知"; el("tool-power-state").textContent = toolPowerError; el("tool-power-state").dataset.error = "true"; el("connection").textContent = "未连接"; state("连接中断；持续任务将停止开启新周期，请确认实际 TCP", true); clearObservation(); update(); setTimeout(connect, 2000); };
+  socket.onclose = () => { vacuumIndicators.disconnect(); window.clearTimeout(requestTimer); pending = ""; motionPending = ""; stopPending = ""; continuousStarting = false; continuousActive = false; continuousRunId = ""; replenishActive = false; replenishOwned = false; replenishStopping = false; replenishAccepted = false; replenishRequest = ""; replenishStopRequest = ""; el("replenish-status").textContent = "连接中断"; el("replenish-detail").textContent = "补料状态未知，请确认机械臂状态"; toolPowerAvailable = false; toolPowerVoltage = null; toolPowerSetPending = ""; toolPowerSetRequested = null; toolPowerStatusPending = ""; toolPowerError = "连接中断，电源状态未知"; el("tool-power-state").textContent = toolPowerError; el("tool-power-state").dataset.error = "true"; el("connection").textContent = "未连接"; state("连接中断；持续任务将停止开启新周期，请确认实际 TCP", true); clearObservation(); update(); setTimeout(connect, 2000); };
   socket.onmessage = (event) => {
     const msg = JSON.parse(event.data);
     vacuumIndicators.receive(msg);
+    if (msg.action === "material_replenish" && msg.arm === "r") {
+      if (msg.type === "action_state") {
+        if (["submitting", "accepted", "canceling", "cancel_requested"].includes(msg.state)) {
+          if ((!replenishActive || msg.state === "submitting") && !motionSession && !motionPending) clearObservation();
+          replenishActive = true;
+          if (msg.state === "accepted") replenishAccepted = true;
+          replenishOwned = !!replenishRequest && msg.request_id === replenishRequest;
+          replenishStopping = ["canceling", "cancel_requested"].includes(msg.state)
+            || (msg.state === "accepted" && replenishStopping);
+          el("replenish-status").textContent = replenishStopping ? "正在停止…" : "运行中";
+        } else if (["rejected", "stopped"].includes(msg.state) || (msg.state === "error" && !replenishAccepted)) {
+          replenishActive = false; replenishOwned = false; replenishStopping = false; replenishAccepted = false; replenishRequest = "";
+          el("replenish-status").textContent = "未完成";
+          el("replenish-detail").textContent = String(msg.message || "补料请求被拒绝");
+        } else if (msg.state === "cancel_rejected" || msg.state === "error") {
+          replenishStopping = false;
+          el("replenish-detail").textContent = String(msg.message || "停止请求未被接受，请检查机械臂");
+        }
+        update(); return;
+      }
+      if (msg.type === "action_feedback") {
+        replenishActive = true;
+        const feedback = msg.feedback || {};
+        const remaining = Number(feedback.wait_remaining_sec);
+        const stages: Record<string, string> = { validating: "检查中", approach: "前往准备位", enter_raise: "进入并上升", waiting: "等待物料", lower_exit: "下降并退出", return_home: "返回初始位" };
+        el("replenish-status").textContent = stages[String(feedback.stage)] || "运行中";
+        el("replenish-detail").textContent = String(feedback.detail || "补料运行中")
+          + (Number.isFinite(remaining) && remaining > 0 ? ` · 等待 ${remaining.toFixed(1)} 秒` : "");
+        update(); return;
+      }
+      if (msg.type === "action_result") {
+        replenishActive = false; replenishOwned = false; replenishStopping = false; replenishAccepted = false; replenishRequest = "";
+        el("replenish-status").textContent = msg.result?.success ? "已完成" : "未完成";
+        el("replenish-detail").textContent = String(msg.result?.message || (msg.result?.success ? "补料完成" : "补料已停止或失败"));
+        update(); return;
+      }
+    }
+    if (msg.type === "error" && msg.request_id === replenishRequest) {
+      replenishActive = false; replenishOwned = false; replenishStopping = false; replenishAccepted = false; replenishRequest = "";
+      el("replenish-status").textContent = "启动失败";
+      el("replenish-detail").textContent = String(msg.message || "补料启动失败");
+      update(); return;
+    }
+    if (msg.type === "error" && msg.request_id === replenishStopRequest) {
+      replenishStopRequest = ""; replenishStopping = false;
+      el("replenish-detail").textContent = String(msg.message || "停止请求失败，请检查机械臂");
+      update(); return;
+    }
     if (msg.type === "pose6d_continuous_status") {
       const isOurStart = msg.request_id === continuousStartRequest;
       const isOurStatus = msg.request_id === continuousStatusRequest;
@@ -942,5 +998,19 @@ el<HTMLButtonElement>("close-motion").onclick = () => {
   state("正在关闭运动会话…");
 };
 el<HTMLButtonElement>("continuous-toggle").onclick = startOrStopContinuous;
+el<HTMLButtonElement>("replenish-start").onclick = () => {
+  if (!socket || socket.readyState !== WebSocket.OPEN || replenishActive) return;
+  replenishRequest = crypto.randomUUID(); replenishActive = true; replenishOwned = true; replenishStopping = false; replenishAccepted = false;
+  el("replenish-status").textContent = "正在启动…";
+  el("replenish-detail").textContent = "正在请求补料轨迹";
+  socket.send(JSON.stringify({ type: "material_replenish", request_id: replenishRequest })); update();
+};
+el<HTMLButtonElement>("replenish-stop").onclick = () => {
+  if (!socket || socket.readyState !== WebSocket.OPEN || !replenishOwned || replenishStopping) return;
+  replenishStopping = true;
+  el("replenish-status").textContent = "正在停止…";
+  replenishStopRequest = crypto.randomUUID();
+  socket.send(JSON.stringify({ type: "cancel_action", arm: "r", action: "material_replenish", request_id: replenishStopRequest })); update();
+};
 window.setInterval(() => requestToolPowerStatus(), 5000);
 connect(); update();

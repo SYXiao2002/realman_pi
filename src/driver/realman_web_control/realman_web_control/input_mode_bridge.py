@@ -11,7 +11,7 @@ from typing import Any, Callable
 from .protocol import ProtocolError
 
 
-MOTION_TYPES = frozenset({"execute_motion", "execute_trajectory", "start_cartesian_velocity"})
+MOTION_TYPES = frozenset({"execute_motion", "execute_trajectory", "start_cartesian_velocity", "material_replenish"})
 
 
 @dataclass(frozen=True)
