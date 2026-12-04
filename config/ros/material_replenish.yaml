@@ -1,0 +1,20 @@
+# Joint angles are in degrees. Positions for the four straight segments are
+# obtained from controller FK using the selected tool; review after tool changes.
+arm: r
+tool_name: tcpsuck
+velocity_percent: 20
+blend_radius_percent: 20
+wait_sec: 3.0
+# Maximum time per trajectory and time allowed for a ROS service response.
+timeout_sec: 60.0
+service_timeout_sec: 3.0
+lease_ttl_sec: 15.0
+joint_tolerance_deg: 0.25
+orientation_tolerance_deg: 5.0
+axis_tolerance_m: 0.01
+waypoints:
+  home: [9.761, 11.964, 106.226, -1.436, 54.786, 10.141]
+  transit: [1.557, 11.343, 90.303, 0.298, 26.945, 6.229]
+  outside: [-2.39, 47.462, 118.469, -5.468, -77.658, 5.026]
+  inside: [-0.951, 55.198, 90.826, -4.622, -57.79, 6.278]
+  raised: [-1.797, 42.324, 90.756, -6.716, -44.986, 8.595]

@@ -6,7 +6,8 @@ from setuptools import setup
 # colcon requires relative data sources; root config remains authoritative.
 config_root = Path("../../../config")
 ros_config = ["grasp_profiles.yaml", "grasp_bridge.yaml", "camera_extrinsics.yaml",
-              "realman_coordinates.yaml", "cameras_ros2.yaml", "gripper.yaml"]
+              "realman_coordinates.yaml", "cameras_ros2.yaml", "gripper.yaml",
+              "material_replenish.yaml"]
 setup(
     name="grasp_bridge", version="0.1.0", packages=["grasp_bridge", "grasp_protocol"],
     package_dir={"grasp_protocol": "../grasp_protocol"},

@@ -545,10 +545,12 @@ class MotionRosPort:
         if not released.success or released.command_busy:
             raise ValueError("driver did not confirm lease release: " + released.message)
 
-    def _settled_joints(self):
+    def _settled_joints(self, cancel=None):
         deadline = time.monotonic() + float(self.config["timeout_sec"])
         problem = "no valid joint feedback"
         while time.monotonic() < deadline:
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("运动已停止")
             with self.joint_lock:
                 samples_now = list(self.joint_samples)
             try:
@@ -558,19 +560,23 @@ class MotionRosPort:
                                       max_speed=self.max_joint_velocity_rad_sec)
             except ValueError as exc:
                 problem = str(exc)
-            time.sleep(.02)
+            if cancel is None:
+                time.sleep(.02)
+            else:
+                cancel.wait(.02)
         raise TimeoutError("fresh, stationary six-joint feedback is unavailable: " + problem)
 
-    def current(self):
+    def current(self, cancel=None):
         self.context()
-        self._settled_joints()
+        self._settled_joints() if cancel is None else self._settled_joints(cancel)
         request = GetCurrentPose.Request()
         request.reference_type, request.reference_name = GetCurrentPose.Request.BASE, "base"
         response = self._service(self.pose, request, read_only=True)
         if not response.success or response.api2_status != 0:
             raise ValueError("BASE TCP readback failed: " + response.message)
         joints = np.asarray(response.current_joint_degrees, dtype=float)
-        expected_degrees = np.rad2deg(self._settled_joints())
+        settled = self._settled_joints() if cancel is None else self._settled_joints(cancel)
+        expected_degrees = np.rad2deg(settled)
         if (joints.shape != (6,) or not np.isfinite(joints).all()
                 or np.max(np.abs(joints - expected_degrees)) > 1.0):
             raise ValueError("TCP readback does not match fresh stationary joint feedback")
